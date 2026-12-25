@@ -1,7 +1,7 @@
 use super::*;
 use crate::analysis::FunctionGraph;
 use crate::analysis::{AnalysisProfile, Limits, analyze_function_with_profile};
-use crate::ir::{FunctionIr, x86_16_stack_evidence};
+use crate::ir::{FunctionIr, X86_16WordsSource, x86_16_stack_evidence};
 use crate::mz::tests::{open, program};
 
 /// `ret`, `retf` and `ret 2`.
@@ -538,8 +538,11 @@ fn a_reverted_join_restores_the_returns() {
 
 #[test]
 fn a_function_with_an_unknown_argument_list_is_not_complete() {
-    // call 0x100; ret, with no cleanup to say how many words it passes
-    let result = decompiled(&[0xe8, 0xed, 0x00, 0xc3], RET);
+    // call 0x100; ret, with no cleanup to say how many words it passes, of
+    // a callee that moves bp: push bp; mov bp,sp; add bp,ax; mov ax,[bp+4];
+    // pop bp; ret
+    let callee = [0x55, 0x8b, 0xec, 0x03, 0xe8, 0x8b, 0x46, 4, 0x5d, 0xc3];
+    let result = decompiled(&[0xe8, 0xed, 0x00, 0xc3], &callee);
     let output = text_of(&result);
     assert!(output.contains("/* unknown arguments */"), "{output}");
     assert_eq!(
@@ -747,4 +750,399 @@ fn an_sp_the_modeled_calls_leave_unknown_is_not_called_a_computed_transfer() {
     let code = [0x74, 5, 0xe8, 0xeb, 0, 0xeb, 4, 0x8b, 0x26, 0, 1, 0xc3];
     let why = refused(&lifted(&code, RET));
     assert!(why.contains("sp at a return is not known"), "{why}");
+}
+
+/// The words of the one call of `code`, and what says so.
+fn passed(code: &[u8], callee: &[u8]) -> Option<(u8, X86_16WordsSource)> {
+    modelled(&lifted(code, callee))
+        .1
+        .words
+        .map(|words| (words.count, words.source))
+}
+
+/// `push bp; mov bp,sp; mov ax,[bp+4]; pop bp; ret`: one word.
+const READS_ONE: &[u8] = &[0x55, 0x8b, 0xec, 0x8b, 0x46, 4, 0x5d, 0xc3];
+
+#[test]
+fn a_call_passes_what_its_callee_removes() {
+    // push ax; call 0x100; ret
+    assert_eq!(
+        passed(&[0x50, 0xe8, 0xec, 0, 0xc3], RET_2),
+        Some((1, X86_16WordsSource::Popped))
+    );
+}
+
+#[test]
+fn a_pushed_cs_is_no_argument_word() {
+    const PUSH_CS: &[u8] = &[0x0e];
+    // Far returns: `retf`, and one that reads a word.
+    let nothing: &[u8] = &[0xcb];
+    let one: &[u8] = &[0x55, 0x8b, 0xec, 0x8b, 0x46, 6, 0x5d, 0xcb];
+    let counted = |body: &[&[u8]], callee| passed(&framed(body), callee);
+    assert_eq!(
+        counted(&[PUSH_CS, CALL], nothing),
+        Some((0, X86_16WordsSource::CalleeList))
+    );
+    assert_eq!(
+        counted(&[PUSH_AX, PUSH_CS, CALL, RESTORE], one),
+        Some((1, X86_16WordsSource::CalleeList))
+    );
+    // `cs` is not one of the words the callee reads.
+    let two: &[u8] = &[0x55, 0x8b, 0xec, 0x8b, 0x46, 8, 0x5d, 0xcb];
+    assert_eq!(counted(&[PUSH_CS, CALL], two), None);
+}
+
+#[test]
+fn a_call_passes_what_its_caller_removes() {
+    // push ax; push ax; call 0x100; add sp,4; ret
+    let code = [0x50, 0x50, 0xe8, 0xeb, 0, 0x83, 0xc4, 4, 0xc3];
+    assert_eq!(
+        passed(&code, RET),
+        Some((2, X86_16WordsSource::CallerRemoves))
+    );
+    // More is removed than the callee reads: a varargs callee.
+    assert_eq!(
+        passed(&code, READS_ONE),
+        Some((2, X86_16WordsSource::CallerRemoves))
+    );
+    // The callee reads more than is removed.
+    let reads_two = [0x55, 0x8b, 0xec, 0x8b, 0x46, 6, 0x5d, 0xc3];
+    let code = [0x50, 0xe8, 0xec, 0, 0x83, 0xc4, 2, 0xc3];
+    assert_eq!(passed(&code, &reads_two), None);
+}
+
+#[test]
+fn a_call_without_a_cleanup_passes_what_its_callee_reads() {
+    let listed = |count| Some((count, X86_16WordsSource::CalleeList));
+    // call 0x100; ret
+    assert_eq!(passed(&[0xe8, 0xed, 0, 0xc3], RET), listed(0));
+    // push si; call 0x100; pop si; ret: a save is no argument.
+    assert_eq!(passed(&[0x56, 0xe8, 0xec, 0, 0x5e, 0xc3], RET), listed(0));
+    // push bp; mov bp,sp; push ax; call 0x100; mov sp,bp; pop bp; ret: a
+    // word the callee does not read.
+    let code = [
+        0x55, 0x8b, 0xec, 0x50, 0xe8, 0xe9, 0, 0x8b, 0xe5, 0x5d, 0xc3,
+    ];
+    assert_eq!(passed(&code, RET), None);
+    assert_eq!(passed(&code, READS_ONE), listed(1));
+    // push bp; mov bp,sp; push ax; push ax; ...: two pushed for one word.
+    let code = [
+        0x55, 0x8b, 0xec, 0x50, 0x50, 0xe8, 0xe8, 0, 0x8b, 0xe5, 0x5d, 0xc3,
+    ];
+    assert_eq!(passed(&code, READS_ONE), None);
+}
+
+/// `push bp; mov bp,sp`, `body`, `pop bp; ret`, with the near calls of
+/// `body` given as `call(offset)`.
+fn framed(body: &[&[u8]]) -> Vec<u8> {
+    let mut code = vec![0x55, 0x8b, 0xec];
+    for part in body {
+        match part {
+            // A near call of an offset of the program.
+            &[0xe8, low, high] => {
+                let next = 0x10 + code.len() as u16 + 3;
+                let target = u16::from_le_bytes([*low, *high]);
+                code.push(0xe8);
+                code.extend(target.wrapping_sub(next).to_le_bytes());
+            }
+            _ => code.extend_from_slice(part),
+        }
+    }
+    code.extend([0x5d, 0xc3]);
+    code
+}
+
+/// `mov ax,value; push ax`.
+const PUSH_11: &[u8] = &[0xb8, 0x11, 0, 0x50];
+const PUSH_22: &[u8] = &[0xb8, 0x22, 0, 0x50];
+const CALL: &[u8] = &[0xe8, 0, 1];
+const PUSH_AX: &[u8] = &[0x50];
+const REMOVE_1: &[u8] = &[0x83, 0xc4, 2];
+const REMOVE_2: &[u8] = &[0x83, 0xc4, 4];
+
+/// The lines of the text that call something.
+fn call_lines(text: &str) -> Vec<&str> {
+    text.lines()
+        .skip_while(|line| line.starts_with("//") || line.ends_with('{'))
+        .filter(|line| line.contains("sub_") || line.contains("(*"))
+        .collect()
+}
+
+#[test]
+fn the_words_of_a_call_are_its_arguments() {
+    // cdecl, near.
+    let code = framed(&[PUSH_22, PUSH_11, CALL, REMOVE_2]);
+    let text = printed(&code, RET);
+    assert!(text.contains("(0x11, 0x22)"), "{text}");
+    assert!(!text.contains("unknown arguments"), "{text}");
+    assert!(!text.contains(" = 0x11;"), "{text}");
+    // The same, far.
+    let far = framed(&[PUSH_22, PUSH_11, &[0x9a, 0, 1, 0, 0], REMOVE_2]);
+    let text = printed(&far, RETF);
+    assert!(text.contains("(0x11, 0x22)"), "{text}");
+    // `push cs; call near` of a far return: cs is no argument.
+    let paired = framed(&[PUSH_11, &[0x0e], CALL, REMOVE_1]);
+    let text = printed(&paired, RETF);
+    assert!(text.contains("(0x11)"), "{text}");
+    assert!(call_lines(&text).len() == 1, "{text}");
+    assert!(!text.contains("local_"), "{text}");
+    // The callee removes the word.
+    let text = printed(&framed(&[PUSH_11, CALL]), RET_2);
+    assert!(text.contains("(0x11)"), "{text}");
+    // More is removed than the callee reads.
+    let text = printed(&framed(&[PUSH_22, PUSH_11, CALL, REMOVE_2]), READS_ONE);
+    assert!(text.contains("(0x11, 0x22)"), "{text}");
+    // A saved register under the argument.
+    let saved = framed(&[&[0x56], PUSH_11, CALL, REMOVE_1, &[0x5e]]);
+    let text = printed(&saved, RET);
+    assert!(text.contains("(0x11)"), "{text}");
+}
+
+/// [`READS_ONE`] at 0x100 and a callee of two words at 0x108.
+const ONE_AND_TWO: &[u8] = &[
+    0x55, 0x8b, 0xec, 0x8b, 0x46, 4, 0x5d, 0xc3, 0x55, 0x8b, 0xec, 0x8b, 0x46, 6, 0x5d, 0xc3,
+];
+const CALL_SECOND: &[u8] = &[0xe8, 8, 1];
+
+#[test]
+fn a_word_pushed_before_a_nested_call_is_passed_on() {
+    // f(g(0x22), 0x11)
+    let code = framed(&[
+        PUSH_11,
+        PUSH_22,
+        CALL,
+        REMOVE_1,
+        PUSH_AX,
+        CALL_SECOND,
+        REMOVE_2,
+    ]);
+    let text = printed(&code, ONE_AND_TWO);
+    let calls = call_lines(&text);
+    assert!(calls.iter().any(|line| line.contains("(0x22)")), "{text}");
+    assert!(calls.iter().any(|line| line.contains(", 0x11)")), "{text}");
+    assert!(!text.contains("unknown arguments"), "{text}");
+    assert!(!text.contains(" = 0x11;"), "{text}");
+}
+
+#[test]
+fn a_nested_call_of_an_unknown_callee_ends_the_walk() {
+    // f(0x11) with a call between the push and f that removes one word.
+    // The jmp leaves the callee its one word to push in its own block.
+    let code =
+        |call: &[u8]| framed(&[PUSH_11, &[0xeb, 0], PUSH_22, call, REMOVE_1, CALL, REMOVE_1]);
+    let text = printed(&code(&[0xe8, 0, 1]), READS_ONE);
+    assert!(text.contains("(0x11)"), "{text}");
+    // call bx
+    assert!(last_call_is_unknown(&code(&[0xff, 0xd3]), READS_ONE));
+}
+
+#[test]
+fn the_walk_passes_a_callee_that_removes_its_words() {
+    // At 0x100 f reads two words; at 0x108 g removes its one and reads the
+    // word at `bp + reads`.
+    let callee = |reads: u8| {
+        [
+            0x55, 0x8b, 0xec, 0x8b, 0x46, 6, 0x5d, 0xc3, 0x55, 0x8b, 0xec, 0x8b, 0x46, reads, 0x5d,
+            0xc2, 2, 0,
+        ]
+    };
+    // f(g(0x22), 0x11)
+    let code = framed(&[PUSH_11, PUSH_22, CALL_SECOND, PUSH_AX, CALL, REMOVE_2]);
+    let text = printed(&code, &callee(4));
+    let calls = call_lines(&text);
+    assert!(calls.iter().any(|line| line.contains("(0x22)")), "{text}");
+    assert!(calls.iter().any(|line| line.contains(", 0x11)")), "{text}");
+    assert!(!text.contains("unknown arguments"), "{text}");
+    // g reads one word more than it removes.
+    assert!(last_call_is_unknown(&code, &callee(6)));
+}
+
+#[test]
+fn the_header_says_what_is_assumed_of_an_unknown_callee() {
+    const ASSUMED: &str = "takes no argument in a register";
+    let text = |call: &[u8]| printed(&framed(&[PUSH_11, call, REMOVE_1]), READS_ONE);
+    assert!(!text(CALL).contains(ASSUMED), "{}", text(CALL));
+    // call bx
+    assert!(text(&[0xff, 0xd3]).contains(ASSUMED));
+}
+
+#[test]
+fn words_of_an_earlier_call_are_not_taken_again() {
+    // One removal for two calls: the second removes the first one's word.
+    let code = framed(&[PUSH_11, CALL, PUSH_22, CALL, REMOVE_2]);
+    let text = printed(&code, READS_ONE);
+    assert!(text.contains("(0x11)"), "{text}");
+    assert!(text.contains("unknown arguments"), "{text}");
+    assert!(!text.contains("0x22, 0x11"), "{text}");
+}
+
+#[test]
+fn a_nested_call_that_could_reach_the_word_ends_the_walk() {
+    let code = |second: &[u8]| {
+        framed(&[
+            &[0x83, 0xec, 2],
+            PUSH_11,
+            second,
+            CALL,
+            REMOVE_1,
+            PUSH_AX,
+            CALL_SECOND,
+            REMOVE_2,
+            &[0x8b, 0xe5],
+        ])
+    };
+    // mov ax,[bp-2]; push ax
+    let text = printed(&code(&[0x8b, 0x46, 0xfe, 0x50]), ONE_AND_TWO);
+    assert!(!text.contains("unknown arguments"), "{text}");
+    // lea ax,[bp-2]; push ax: the callee may write through it.
+    let text = printed(&code(&[0x8d, 0x46, 0xfe, 0x50]), ONE_AND_TWO);
+    assert!(text.contains("unknown arguments"), "{text}");
+}
+
+#[test]
+fn an_argument_stored_on_two_paths_is_unknown() {
+    // jz +3; mov ax,0x11; push ax: one push of a value joined from two paths.
+    let code = framed(&[&[0x74, 3, 0xb8, 0x11, 0], PUSH_AX, CALL, REMOVE_1]);
+    let text = printed(&code, RET);
+    assert!(!text.contains("unknown arguments"), "{text}");
+    // jz +6; mov ax,0x11; push ax; jmp +4; mov ax,0x22; push ax
+    let code = framed(&[&[0x74, 6], PUSH_11, &[0xeb, 4], PUSH_22, CALL, REMOVE_1]);
+    let text = printed(&code, RET);
+    assert!(text.contains("unknown arguments"), "{text}");
+}
+
+/// `mov sp,bp`.
+const RESTORE: &[u8] = &[0x8b, 0xe5];
+
+/// Whether the last call of the text states no argument list.
+fn last_call_is_unknown(code: &[u8], callee: &[u8]) -> bool {
+    let text = printed(code, callee);
+    let calls = call_lines(&text);
+    calls
+        .last()
+        .unwrap_or_else(|| panic!("{text}"))
+        .contains("unknown arguments")
+}
+
+#[test]
+fn a_word_still_pushed_makes_the_list_unknown() {
+    // push 0x11; push 0x22; call g; add sp,2; push ax; call f: f is passed
+    // 0x11 too, which it does not read.
+    let code = framed(&[PUSH_11, PUSH_22, CALL, REMOVE_1, PUSH_AX, CALL, RESTORE]);
+    assert!(last_call_is_unknown(&code, READS_ONE));
+    // The push is in the block before.
+    let code = framed(&[PUSH_11, &[0xeb, 0], CALL, RESTORE]);
+    assert!(last_call_is_unknown(&code, RET));
+    // Nothing but saved registers pushed, in a block before.
+    let code = framed(&[&[0x56], &[0xeb, 0], CALL, &[0x5e]]);
+    assert!(!last_call_is_unknown(&code, RET));
+}
+
+#[test]
+fn a_local_is_no_argument() {
+    // sub sp,2; mov word [bp-2],5; push ax; call f; add sp,4
+    const STORE_LOCAL: &[u8] = &[0xc7, 0x46, 0xfe, 5, 0];
+    for allocate in [&[0x83, 0xec, 2][..], &[0x51]] {
+        let code = framed(&[allocate, STORE_LOCAL, PUSH_AX, CALL, REMOVE_2]);
+        assert!(last_call_is_unknown(&code, RET), "{allocate:x?}");
+    }
+    // The same with two pushes.
+    let code = framed(&[PUSH_11, PUSH_AX, CALL, REMOVE_2]);
+    assert!(!last_call_is_unknown(&code, RET));
+}
+
+#[test]
+fn a_register_not_popped_back_is_an_argument_word() {
+    // push si; push ax; call f, which reads one word
+    let code = framed(&[&[0x56], PUSH_AX, CALL, RESTORE]);
+    assert_eq!(passed(&code, READS_ONE), None);
+    // Popped back into another register, and into its own.
+    let code = framed(&[&[0x56], CALL, &[0x5f]]);
+    assert!(last_call_is_unknown(&code, RET));
+    let code = framed(&[&[0x56], PUSH_AX, CALL, REMOVE_1, &[0x5e]]);
+    assert!(!last_call_is_unknown(&code, READS_ONE));
+}
+
+#[test]
+fn a_pushed_cs_of_a_near_return_is_a_word() {
+    // push cs; call near, of a callee that returns near
+    let code = framed(&[&[0x0e], CALL, RESTORE]);
+    assert!(last_call_is_unknown(&code, RET));
+}
+
+/// The stores to locals the text prints.
+fn printed_stores(text: &str) -> usize {
+    text.lines()
+        .filter(|line| line.trim_start().starts_with("local_") && line.contains(" = "))
+        .count()
+}
+
+#[test]
+fn a_store_only_one_call_shows_stays() {
+    // push si; call g, which reads two words; add sp,2; push si; call f,
+    // which reads one; add sp,2. g states no list, so its push is what
+    // says the word is there.
+    const PUSH_SI: &[u8] = &[0x56];
+    let code = framed(&[PUSH_SI, CALL_SECOND, REMOVE_1, PUSH_SI, CALL, REMOVE_1]);
+    let text = printed(&code, ONE_AND_TWO);
+    assert_eq!(call_lines(&text).len(), 2, "{text}");
+    assert_eq!(text.matches("unknown arguments").count(), 1, "{text}");
+    assert_eq!(printed_stores(&text), 1, "{text}");
+}
+
+#[test]
+fn a_store_in_the_block_before_is_shown_only_at_its_call() {
+    // push 0x11; jmp to the call
+    let code = framed(&[PUSH_11, &[0xeb, 0], CALL, REMOVE_1]);
+    let text = printed(&code, READS_ONE);
+    assert!(text.contains("(0x11)"), "{text}");
+    assert_eq!(printed_stores(&text), 0, "{text}");
+}
+
+#[test]
+fn a_callee_that_takes_registers_has_more_arguments() {
+    // mov [0x60],ax; push bp; mov bp,sp; mov ax,[bp+4]; pop bp; ret
+    let callee = [0xa3, 0x60, 0, 0x55, 0x8b, 0xec, 0x8b, 0x46, 4, 0x5d, 0xc3];
+    let text = printed(&framed(&[PUSH_11, CALL, REMOVE_1]), &callee);
+    assert!(
+        text.contains("(0x11 /* , more arguments unknown */)"),
+        "{text}"
+    );
+}
+
+#[test]
+fn a_word_read_before_a_nested_call_is_printed_as_read_then() {
+    // g reads its word and writes [0x50]; f reads two words.
+    let callee = [
+        0x55, 0x8b, 0xec, 0xc7, 6, 0x50, 0, 5, 0, 0x8b, 0x46, 4, 0x5d, 0xc3, 0x55, 0x8b, 0xec,
+        0x8b, 0x46, 6, 0x5d, 0xc3,
+    ];
+    // push word [0x50]; push 0x11; call g; add sp,2; push ax; call f;
+    // add sp,4
+    let code = framed(&[
+        &[0xff, 0x36, 0x50, 0],
+        PUSH_11,
+        CALL,
+        REMOVE_1,
+        PUSH_AX,
+        &[0xe8, 0x0e, 1],
+        REMOVE_2,
+    ]);
+    let text = printed(&code, &callee);
+    let lines: Vec<&str> = text.lines().collect();
+    let inner = lines
+        .iter()
+        .position(|line| line.contains("sub_10000100(0x11)"))
+        .unwrap_or_else(|| panic!("{text}"));
+    let outer = lines
+        .iter()
+        .position(|line| line.contains("sub_1000010e("))
+        .unwrap_or_else(|| panic!("{text}"));
+    // The word is read into a variable above the first call.
+    let read = lines
+        .iter()
+        .position(|line| line.contains("0x50") && line.contains(" = "))
+        .unwrap_or_else(|| panic!("{text}"));
+    assert!(read < inner && inner < outer, "{text}");
+    assert!(!lines[outer].contains("0x50"), "{text}");
 }

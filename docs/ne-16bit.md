@@ -249,8 +249,8 @@ two-register results are not modelled.
 ### Calls
 
 Where the stack effect of a call can be decided, the walk follows `sp`, `bp`
-and the preserved registers across it. Which pushed words are its arguments is
-not decided: the call prints with `/* unknown arguments */`.
+and the preserved registers across it. Which of the pushed words are its
+arguments is decided separately (see [call arguments](#call-arguments)).
 
 A call pushes 2 bytes (near) or 4 (far). Where the callee's returns take R
 bytes of return address and N more, `sp` ends at its value before the call
@@ -328,6 +328,63 @@ Where the model does not fit a function (`sp` differs between paths that join,
 or a return turns into a computed transfer that it is not with the calls left
 opaque), all its calls are opaque. A return that is a computed transfer either
 way leaves them modelled.
+
+### Call arguments
+
+A modelled call shows its stack arguments as `f(a, b)`, one 16-bit argument
+per word, the word at the lowest address (the last one pushed) first. A far
+pointer or a `long` is two arguments. The words start at `sp` of the call, two
+bytes higher for `push cs` then a near call, whose `push cs` is part of the
+call and not shown.
+
+How many words a call passes is the first of:
+
+1. the words the callee pops (`ret N`, `retf N`);
+2. the words the caller removes right after the call. A `pop` that restores a
+   register something reads is no argument removal;
+3. without either, the words above its return address that the callee
+   accesses, where every access of the callee is accounted for.
+
+The first is what the callee's code says. The other two are inferences: a
+caller may remove several calls' words at once, and a callee need not read
+every argument.
+
+Whatever gives the number, each of those words has to be one that a push put
+there, on every path to the call. Words counted from the callee's accesses
+also need every other word still pushed above them to be a saved `bp`, `si`,
+`di` or `ds`, one that only ever leaves the stack back into the register it was
+read from, and `sp` known at the call. A callee that accesses none passes none
+only where no other word is pushed for a call.
+
+A call shows either all those words or none: where the store of one is not
+found, or the callee accesses more words than the count, it prints
+`/* unknown arguments */`. Where the callee accesses fewer words than the
+caller removes and one of the others is missing, they may be an earlier call's
+whose removal was left to this one, and nothing is shown either.
+
+A callee that may read `ax`, `bx`, `cx`, `dx`, `si`, `di` or `es` before
+writing it, or raises a software interrupt before writing them all, is taken
+to have arguments in registers. Its calls show the stack words followed by
+`/* , more arguments unknown */`, and the function stays partial. A push of
+`ax`, `bx`, `cx`, `dx` or `es` is counted as a read where the pushed word is an
+argument of a call whose words are counted; any other push of a register saves
+it or makes room. What the callees of a callee read is not followed. A callee
+that is called through a pointer, imported or not listed is
+assumed to take its arguments on the stack only. Where a call rests
+on its caller's cleanup, the `// assumes:` line says so.
+
+The words of a call may be pushed before an earlier one, as in `f(a, g(b))`.
+The search goes on past `g` only where `g`'s own words are all known, `g` is
+a direct callee whose accesses above the return address are all accounted
+for, `g` does not use its caller's frame or
+access beyond those words, and the function hands no frame address out; `a` is
+then taken from above the words of `g`. It stops where paths that push
+differently join.
+
+A store is not printed where a call's argument list was read from it and every
+call the word may reach from there shows it or has all of its own words found.
+A push no call shows stays a store, and so does one into a slot that the
+function also uses as a local object whose address it hands out.
 
 ### What callees do to the stack
 

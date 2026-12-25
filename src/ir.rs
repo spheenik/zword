@@ -2039,6 +2039,29 @@ pub struct X86_16Site {
     pub basis: I386Basis,
     /// What the callee's code does beyond the convention.
     pub callee: X86_16Callee,
+    /// The argument words the call passes, as far as its evidence says.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub words: Option<X86_16Words>,
+}
+
+/// How many 16-bit words a call passes, lowest address first. It stands
+/// only where the stores of all of them are found before the call.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+pub struct X86_16Words {
+    pub count: u8,
+    pub source: X86_16WordsSource,
+}
+
+/// What says how many words a 16-bit x86 call passes.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+pub enum X86_16WordsSource {
+    /// The callee's returns remove them.
+    Popped,
+    /// The caller removes them right after the call.
+    CallerRemoves,
+    /// The callee accesses these, and the caller pushed as many and removes
+    /// none right after the call.
+    CalleeList,
 }
 
 /// What the code of one 16-bit x86 callee does to its caller, beyond what
@@ -2053,9 +2076,27 @@ pub struct X86_16Callee {
     /// known, and whether it writes there.
     pub reach: u16,
     pub reach_writes: bool,
+    /// `reach` is all it accesses there, see [`Self::accessed_words`].
+    #[serde(default)]
+    pub listed: bool,
+    /// It reads `ax`, `bx`, `cx`, `dx`, `si`, `di` or `es` before writing
+    /// it, so it takes arguments in registers.
+    /// A stored value that does not say is taken to read them.
+    #[serde(default = "may_take_register_arguments")]
+    pub register_arguments: bool,
+}
+
+fn may_take_register_arguments() -> bool {
+    true
 }
 
 impl X86_16Callee {
+    /// The words above its return address that it accesses, where those are
+    /// known to be all: its parameters, where its returns remove none.
+    pub(crate) fn accessed_words(&self) -> Option<u16> {
+        self.listed.then_some(self.reach)
+    }
+
     /// Whether a call of it keeps the register `root`.
     pub(crate) fn preserves(self, root: &str) -> bool {
         x86_16_preserves(root)
@@ -2075,15 +2116,28 @@ pub struct X86_16Opaque {
     pub callee: X86_16Callee,
 }
 
+/// How far above `sp` before a 16-bit x86 call instruction that pushes
+/// `call_bytes` the first word above a return address of `return_bytes`
+/// lies: the `cs` of `push cs; call near` to `retf` lies below it.
+pub(crate) fn x86_16_arguments_at(return_bytes: u8, call_bytes: u8) -> i16 {
+    i16::from(return_bytes) - i16::from(call_bytes)
+}
+
 impl X86_16Call {
+    /// [`x86_16_arguments_at`] of this call, zero where it is none.
+    pub(crate) fn arguments_at(self) -> i16 {
+        self.site.map_or(0, |site| {
+            x86_16_arguments_at(self.return_address_bytes, site.call_bytes)
+        })
+    }
+
     /// How far `sp` is from where it was before the call instruction, once
     /// the callee has returned: the return address beyond what the call
     /// pushed (the `cs` of `push cs; call near` to `retf`) and what the
     /// callee removes. The stack probe lowers it by `ax` besides.
     pub(crate) fn sp_change(self) -> i16 {
         self.site.map_or(0, |site| {
-            (i16::from(self.return_address_bytes) - i16::from(site.call_bytes))
-                .wrapping_add(site.callee_pops as i16)
+            self.arguments_at().wrapping_add(site.callee_pops as i16)
         })
     }
 

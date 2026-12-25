@@ -291,6 +291,8 @@ fn words_read_back() {
             uses_frame: false,
             reach: 0,
             reach_writes: false,
+            listed: false,
+            register_arguments: Some(false),
         },
         CalleeSummary {
             stack: returns(2, 0, false),
@@ -299,6 +301,8 @@ fn words_read_back() {
             uses_frame: true,
             reach: 3,
             reach_writes: true,
+            listed: false,
+            register_arguments: Some(true),
         },
         CalleeSummary {
             stack: CalleeStack::StackProbe {
@@ -310,6 +314,8 @@ fn words_read_back() {
             uses_frame: false,
             reach: 0,
             reach_writes: false,
+            listed: false,
+            register_arguments: Some(false),
         },
         CalleeSummary {
             stack: unknown("recursive"),
@@ -318,6 +324,8 @@ fn words_read_back() {
             uses_frame: false,
             reach: 2,
             reach_writes: false,
+            listed: true,
+            register_arguments: Some(false),
         },
         CalleeSummary {
             stack: CalleeStack::Contradicts("iret".to_owned()),
@@ -326,6 +334,8 @@ fn words_read_back() {
             uses_frame: false,
             reach: 0,
             reach_writes: false,
+            listed: false,
+            register_arguments: Some(false),
         },
     ] {
         assert_eq!(CalleeSummary::parse(&summary.words()), Some(summary));
@@ -492,4 +502,91 @@ fn an_sp_merely_unknown_at_a_return_contradicts_nothing() {
         stack(&[0x74, 2, 0x50, 0xc3, 0x8b, 0xe5, 0xc3]),
         contradicts("computed-return")
     );
+}
+
+#[test]
+fn a_register_read_before_it_is_written_is_an_argument() {
+    let takes = |code: &[u8]| summary(code).effects().register_arguments;
+    // push bx; mov bx, 1; pop bx; ret: a save is no read.
+    assert!(!takes(&[0x53, 0xbb, 1, 0, 0x5b, 0xc3]));
+    // xor ax, ax; mov bx, ax; ret
+    assert!(!takes(&[0x31, 0xc0, 0x8b, 0xd8, 0xc3]));
+    // call 0x100; mov bx, ax; ret: what a call leaves is its result.
+    assert!(!takes(&[0xe8, 0xed, 0, 0x8b, 0xd8, 0xc3]));
+    // mov [0x60], ax; ret
+    assert!(takes(&[0xa3, 0x60, 0, 0xc3]));
+    // mov al, 1; mov [0x60], ax; ret: ah is the caller's.
+    assert!(takes(&[0xb0, 1, 0xa3, 0x60, 0, 0xc3]));
+    // jz +3; mov dx, 1; mov [0x60], dx; ret: not written on every path.
+    assert!(takes(&[0x74, 3, 0xba, 1, 0, 0x89, 0x16, 0x60, 0, 0xc3]));
+    // mov es:[0x60], cs; ret
+    assert!(takes(&[0x26, 0x8c, 0x0e, 0x60, 0, 0xc3]));
+}
+
+#[test]
+fn an_interrupt_may_read_the_registers_not_written() {
+    let takes = |code: &[u8]| summary(code).effects().register_arguments;
+    // mov ah, 9; int 0x21; ret: the service takes dx.
+    assert!(takes(&[0xb4, 9, 0xcd, 0x21, 0xc3]));
+}
+
+#[test]
+fn a_count_that_may_be_written_is_read() {
+    let takes = |code: &[u8]| summary(code).effects().register_arguments;
+    // xor bx, bx; mov es, bx; xor si, si; xor di, di; rep movsw; ret: cx.
+    assert!(takes(&[
+        0x31, 0xdb, 0x8e, 0xc3, 0x31, 0xf6, 0x31, 0xff, 0xf3, 0xa5, 0xc3
+    ]));
+}
+
+#[test]
+fn a_stored_summary_without_register_evidence_is_not_taken_to_take_none() {
+    let words = ["ret=2", "pops=0", "proven"].map(str::to_owned);
+    let summary = CalleeSummary::parse(&words).unwrap();
+    assert!(summary.effects().register_arguments);
+}
+
+#[test]
+fn a_pushed_register_passed_to_a_call_is_read() {
+    let takes = |code: &[u8]| {
+        // `ret 2` at 0x100.
+        let image = image(&[(0x10, code), (0x100, &[0xc2, 2, 0])]);
+        summarize(&image, BASE + 0x10, SUMMARY_DEPTH)
+            .effects()
+            .register_arguments
+    };
+    // push ax; call 0x100; ret
+    assert!(takes(&[0x50, 0xe8, 0xec, 0, 0xc3]));
+    // mov ax, 1; push ax; call 0x100; ret
+    assert!(!takes(&[0xb8, 1, 0, 0x50, 0xe8, 0xe9, 0, 0xc3]));
+    // push si; call 0x100; ret: si is kept by convention.
+    assert!(!takes(&[0x56, 0xe8, 0xec, 0, 0xc3]));
+    // push cx; push ax; call 0x100; pop cx; ret with ax written: the first
+    // push passes nothing.
+    assert!(!takes(&[0x51, 0xb8, 1, 0, 0x50, 0xe8, 0xe8, 0, 0x59, 0xc3]));
+}
+
+#[test]
+fn a_stored_callee_without_register_evidence_is_not_taken_to_take_none() {
+    let stored = r#"{"changes":0,"uses_frame":false,"reach":0,"reach_writes":false}"#;
+    let callee: crate::ir::X86_16Callee = serde_json::from_str(stored).unwrap();
+    assert!(callee.register_arguments);
+}
+
+#[test]
+fn a_parameter_list_is_known_where_every_access_is() {
+    let listed = |code: &[u8]| {
+        let summary = summary(code);
+        (summary.listed, summary.reach)
+    };
+    // push bp; mov bp, sp; mov ax, [bp+6]; pop bp; ret
+    assert_eq!(
+        listed(&[0x55, 0x8b, 0xec, 0x8b, 0x46, 6, 0x5d, 0xc3]),
+        (true, 2)
+    );
+    assert_eq!(listed(&[0xc3]), (true, 0));
+    // Also where the returns remove words.
+    assert_eq!(listed(&[0xc2, 2, 0]), (true, 0));
+    // push bp; mov bp, sp; add bp, ax; mov ax, [bp+4]; pop bp; ret
+    assert!(!listed(&[0x55, 0x8b, 0xec, 0x03, 0xe8, 0x8b, 0x46, 4, 0x5d, 0xc3]).0);
 }

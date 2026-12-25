@@ -58,8 +58,8 @@ mod counters;
 use serde::Serialize;
 
 use crate::ir::{
-    BinaryOp, Effect, FunctionIr, LiftStatus, Location, RegisterSlice, Value as IrValue,
-    X86BitCountOp,
+    BinaryOp, CallConvention, Effect, FunctionIr, I386Basis, LiftStatus, Location, RegisterSlice,
+    Value as IrValue, X86_16Call, X86_16Site, X86BitCountOp,
 };
 use crate::jump_table::JumpTableEvidence;
 use crate::ssa::Variable;
@@ -8477,6 +8477,23 @@ impl Printer<'_> {
                 assumed.len(),
                 if assumed.len() == 1 { "" } else { "s" }
             ));
+        }
+        if assumed.iter().any(|call| {
+            matches!(
+                call.convention,
+                Some(CallConvention::X86_16(X86_16Call {
+                    site: Some(X86_16Site {
+                        basis: I386Basis::CallerCleanup,
+                        ..
+                    }),
+                    ..
+                }))
+            )
+        }) {
+            parts.push(
+                "a callee known only by its caller's cleanup takes no argument in a register"
+                    .to_owned(),
+            );
         }
         // The inferred-types layer names frame slots although frame
         // addresses are passed to calls: what that rests on.

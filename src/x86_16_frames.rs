@@ -13,7 +13,7 @@ use super::x86_16_stack::{self, StackEvidence};
 use super::{
     BinaryOp, CallConvention, ControlTarget, Effect, I386Basis, InstructionIr, IrBlock, LiftStatus,
     Location, RegisterSlice, Value, X86_16_STACK_POINTER, X86_16Call, X86_16Callee, X86_16Opaque,
-    X86_16Site, x86_16_segment_loaded,
+    X86_16Site, X86_16Words, X86_16WordsSource, x86_16_arguments_at, x86_16_segment_loaded,
 };
 use crate::analysis::{Block, FunctionGraph, InstructionRecord};
 use crate::x86_16_calls::{CalleeStack, CalleeSummary, decode, next_address};
@@ -164,6 +164,14 @@ pub(super) fn judge(graph: &FunctionGraph, facts: &HashMap<u64, CalleeSummary>) 
             evidence = plain;
         }
     }
+    if failure.is_none() {
+        for &(block_index, index) in &decided {
+            keep_pushed_words(
+                &mut modelled[block_index].instructions[index],
+                &mut evidence,
+            );
+        }
+    }
     match failure {
         Some(why) => {
             for (block_index, index) in decided {
@@ -177,6 +185,33 @@ pub(super) fn judge(graph: &FunctionGraph, facts: &HashMap<u64, CalleeSummary>) 
         returns,
         evidence,
         opaque_calls,
+    }
+}
+
+/// Keep the argument words of the modelled call `lifted` only where the walk
+/// shows the caller pushed every one of them. Words counted from what the
+/// callee reads are the arguments only where nothing else is pushed for a
+/// call. The pushes of the words kept are recorded in `evidence`.
+fn keep_pushed_words(lifted: &mut InstructionIr, evidence: &mut StackEvidence) {
+    let address = lifted.address;
+    for effect in &mut lifted.effects {
+        if let Effect::AbiCall {
+            convention: CallConvention::X86_16(call),
+            ..
+        } = effect
+            && let Some(mut site) = call.site
+            && let Some(words) = site.words
+        {
+            let at = call.arguments_at();
+            let alone = words.source == X86_16WordsSource::CalleeList;
+            if evidence.pushed_arguments(address, at, words.count, alone) {
+                let pushes: Vec<u64> = evidence.pushes_of(address, at, words.count).collect();
+                evidence.passed.extend(pushes);
+            } else {
+                site.words = None;
+                call.site = Some(site);
+            }
+        }
     }
 }
 
@@ -238,7 +273,7 @@ fn known_callee(
         _ => call_bytes,
     };
     Some(X86_16Opaque {
-        arguments_at: i16::from(return_bytes) - i16::from(call_bytes),
+        arguments_at: x86_16_arguments_at(return_bytes, call_bytes),
         callee: callee.effects(),
     })
 }
@@ -275,6 +310,8 @@ fn decide(
             .is_some_and(|previous| previous.code() == Code::Pushw_CS);
     let cleanup = caller_cleanup(graph, block, index);
     let removes = cleanup.as_ref().map(|cleanup| cleanup.bytes);
+    // A `pop` whose value is read restores a saved register.
+    let restores = cleanup.as_ref().and_then(|cleanup| cleanup.popped) == Some(false);
     let callee = match target {
         ControlTarget::Direct { address } => facts.get(address).map(|callee| (*address, callee)),
         ControlTarget::Indirect { .. } => None,
@@ -290,6 +327,8 @@ fn decide(
             allocates,
             basis,
             callee: effects,
+            words: passed(callee_pops, removes, restores, effects)
+                .filter(|words| !probe && u16::from(words.count) >= effects.reach),
         }),
     };
     let basis = |proven: bool| {
@@ -371,15 +410,7 @@ impl Cleanup {
     /// which may remove its arguments itself.
     fn matches(&self, pushed: &[Option<String>], imported: bool) -> bool {
         let words = usize::from(self.bytes / 2);
-        let saved = |word: &Option<String>| {
-            matches!(
-                word.as_deref(),
-                Some("x86_16_bp" | "x86_16_si" | "x86_16_di" | "x86_16_ds")
-            )
-        };
-        self.popped.is_none_or(|dead| dead && !imported)
-            && words <= pushed.len()
-            && pushed[words..].iter().all(saved)
+        self.popped.is_none_or(|dead| dead && !imported) && takes(pushed, words)
     }
 }
 
@@ -492,6 +523,41 @@ fn writes_register(effect: &Effect, root: &str) -> bool {
         } => root == registers.accumulator() || *bits != 8 && root == registers.data(),
         _ => false,
     }
+}
+
+/// Whether the `pushed` words, the last first, are `words` for a call and
+/// nothing but saved registers below them.
+fn takes(pushed: &[Option<String>], words: usize) -> bool {
+    let saved = |word: &Option<String>| {
+        matches!(
+            word.as_deref(),
+            Some("x86_16_bp" | "x86_16_si" | "x86_16_di" | "x86_16_ds")
+        )
+    };
+    words <= pushed.len() && pushed[words..].iter().all(saved)
+}
+
+/// The argument words a modelled call may pass: what its callee removes,
+/// else what the caller removes right after it, else what the callee
+/// accesses. [`keep_pushed_words`] says whether the caller pushed them.
+fn passed(
+    callee_pops: u16,
+    removes: Option<u16>,
+    restores: bool,
+    callee: X86_16Callee,
+) -> Option<X86_16Words> {
+    let words = |count: u16, source| {
+        u8::try_from(count)
+            .ok()
+            .map(|count| X86_16Words { count, source })
+    };
+    if callee_pops > 0 {
+        return words(callee_pops / 2, X86_16WordsSource::Popped);
+    }
+    if let Some(removes) = removes {
+        return words(removes / 2, X86_16WordsSource::CallerRemoves).filter(|_| !restores);
+    }
+    words(callee.accessed_words()?, X86_16WordsSource::CalleeList)
 }
 
 /// The words pushed at the end of `before`, the last one first, each with the

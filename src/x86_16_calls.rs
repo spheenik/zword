@@ -11,12 +11,16 @@
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
-use iced_x86::{Code, Decoder, DecoderOptions, Instruction, Mnemonic, OpKind, Register};
+use iced_x86::{
+    Code, Decoder, DecoderOptions, Instruction, InstructionInfoFactory, Mnemonic, OpAccess, OpKind,
+    Register,
+};
 
 use crate::analysis::{
-    AnalysisProfile, AnalysisStatus, FunctionGraph, InstructionRecord, Limits,
+    AnalysisProfile, AnalysisStatus, Block, FunctionGraph, InstructionRecord, Limits,
     analyze_function_with_profile,
 };
+use crate::decompile::summary::MAX_STACK_PARAMETERS;
 use crate::image::Image;
 use crate::ir::{ControlTarget, Effect, X86_16Callee, x86_16_effects, x86_16_own_stack};
 use crate::ne::NeRelocation;
@@ -85,6 +89,11 @@ pub struct CalleeSummary {
     /// and whether it writes there.
     pub reach: u16,
     pub reach_writes: bool,
+    /// It returns, and `reach` is all it accesses there.
+    pub listed: bool,
+    /// Its code may read a register that could pass an argument before
+    /// writing it. `None` where that was not looked at.
+    pub register_arguments: Option<bool>,
 }
 
 impl CalleeSummary {
@@ -95,6 +104,12 @@ impl CalleeSummary {
             uses_frame: self.uses_frame,
             reach: self.reach,
             reach_writes: self.reach_writes,
+            listed: self.listed,
+            // A callee whose returns are known and whose registers were not
+            // looked at may take some.
+            register_arguments: self
+                .register_arguments
+                .unwrap_or(matches!(self.stack, CalleeStack::Returns { .. })),
         }
     }
 
@@ -129,6 +144,17 @@ impl CalleeSummary {
         if self.uses_frame {
             words.push("uses-frame".to_owned());
         }
+        if self.listed {
+            words.push("listed".to_owned());
+        }
+        if let Some(taken) = self.register_arguments {
+            let word = if taken {
+                "register-arguments"
+            } else {
+                "no-register-arguments"
+            };
+            words.push(word.to_owned());
+        }
         if let Some(slot) = self.slot {
             words.push(format!("slot=0x{slot:x}"));
         }
@@ -151,6 +177,12 @@ impl CalleeSummary {
             }
             marked
         };
+        let register_arguments = if marked("register-arguments") {
+            Some(true)
+        } else {
+            marked("no-register-arguments").then_some(false)
+        };
+        let listed = marked("listed");
         let uses_frame = marked("uses-frame");
         let reach_writes = marked("writes");
         let reach = match words.last()?.strip_prefix("reach=") {
@@ -205,6 +237,8 @@ impl CalleeSummary {
             uses_frame,
             reach,
             reach_writes,
+            listed,
+            register_arguments,
         })
     }
 }
@@ -307,6 +341,8 @@ fn summary_of(stack: CalleeStack) -> CalleeSummary {
         uses_frame: false,
         reach: 0,
         reach_writes: false,
+        listed: false,
+        register_arguments: None,
     }
 }
 
@@ -470,14 +506,8 @@ fn classify(graph: &FunctionGraph, facts: &HashMap<u64, CalleeSummary>) -> Calle
             .any(|instruction| names_frame(&instruction));
     // What lies above the return address, where the returns say its size.
     let above = returns.map_or(0, |(return_bytes, _)| i16::from(return_bytes));
-    let accessed = evidence
-        .accesses
-        .iter()
-        .map(|&(at, bytes)| at.saturating_add(bytes as i16))
-        .max()
-        .filter(|_| above > 0)
-        .map_or(0, |end| end.saturating_sub(above).max(0) as u16);
-    let reach = accessed.div_ceil(2);
+    let words = returns.map_or(0, |(return_bytes, _)| evidence.words_above(return_bytes));
+    let reach = u16::try_from(words).unwrap_or(u16::MAX);
     let reach_writes = above > 0 && evidence.written_to > above;
     let contradicts = |how: &str| CalleeStack::Contradicts(how.to_owned());
     // Code the traversal did not reach could hold another return. What an
@@ -502,13 +532,145 @@ fn classify(graph: &FunctionGraph, facts: &HashMap<u64, CalleeSummary>) -> Calle
                 && !evidence.unsure,
         },
     };
+    let listed = traversed
+        && evidence.unknown.is_none()
+        && usize::from(reach) <= MAX_STACK_PARAMETERS
+        && matches!(stack, CalleeStack::Returns { .. });
     CalleeSummary {
         changes: evidence.changes,
         uses_frame,
         reach,
         reach_writes,
+        listed,
+        register_arguments: Some(reads_argument_register(graph, &evidence.passed)),
         ..summary_of(stack)
     }
+}
+
+/// The registers that can pass an argument, by their bytes where they have
+/// two: `ax`, `bx`, `cx`, `dx`, `si`, `di` and `es`.
+const ARGUMENT_REGISTERS: [(Register, u16); 15] = [
+    (Register::AL, 1),
+    (Register::AH, 2),
+    (Register::AX, 3),
+    (Register::BL, 4),
+    (Register::BH, 8),
+    (Register::BX, 12),
+    (Register::CL, 16),
+    (Register::CH, 32),
+    (Register::CX, 48),
+    (Register::DL, 64),
+    (Register::DH, 128),
+    (Register::DX, 192),
+    (Register::SI, 256),
+    (Register::DI, 512),
+    (Register::ES, 1024),
+];
+
+/// The bits of [`ARGUMENT_REGISTERS`] a call does not keep, `ax`, `bx`, `cx`,
+/// `dx` and `es`.
+const UNPRESERVED: u16 = 0x4ff;
+
+fn register_bits(register: Register) -> u16 {
+    let register = match register {
+        Register::EAX => Register::AX,
+        Register::EBX => Register::BX,
+        Register::ECX => Register::CX,
+        Register::EDX => Register::DX,
+        Register::ESI => Register::SI,
+        Register::EDI => Register::DI,
+        other => other,
+    };
+    ARGUMENT_REGISTERS
+        .iter()
+        .find(|(candidate, _)| *candidate == register)
+        .map_or(0, |&(_, bits)| bits)
+}
+
+/// Whether some path from the entry of `graph` reads one of
+/// [`ARGUMENT_REGISTERS`] before writing it. Pushing one is no read, as it
+/// saves the register or makes room, unless the push is one of `passed`, the
+/// pushes of a counted argument word, and the register one of
+/// [`UNPRESERVED`]. A software interrupt may read any.
+fn reads_argument_register(graph: &FunctionGraph, passed: &BTreeSet<u64>) -> bool {
+    // By block, the registers some path to it has not written.
+    let mut unwritten = HashMap::from([(graph.entry, 0x7ff_u16)]);
+    let mut work = vec![graph.entry];
+    let blocks: HashMap<u64, &Block> = graph
+        .blocks
+        .iter()
+        .map(|block| (block.start, block))
+        .collect();
+    let mut info = InstructionInfoFactory::new();
+    while let Some(start) = work.pop() {
+        let Some(block) = blocks.get(&start) else {
+            continue;
+        };
+        let mut state = unwritten[&start];
+        for record in &block.instructions {
+            let Some(instruction) = decode(record) else {
+                continue;
+            };
+            let operands_equal = instruction.op_count() == 2
+                && instruction.op0_kind() == OpKind::Register
+                && instruction.op1_kind() == OpKind::Register
+                && instruction.op0_register() == instruction.op1_register();
+            // `xor ax, ax` and its kin write without reading.
+            let clears = operands_equal
+                && matches!(
+                    instruction.mnemonic(),
+                    Mnemonic::Xor | Mnemonic::Sub | Mnemonic::Sbb
+                );
+            let pushes = instruction.mnemonic() == Mnemonic::Push
+                && instruction.op0_kind() == OpKind::Register;
+            let used = info.info(&instruction);
+            let reads = used.used_registers().iter().filter(|used| {
+                matches!(
+                    used.access(),
+                    OpAccess::Read
+                        | OpAccess::CondRead
+                        | OpAccess::ReadWrite
+                        | OpAccess::ReadCondWrite
+                )
+            });
+            let mask = match pushes {
+                false => 0x7ff,
+                true if passed.contains(&record.address) => UNPRESERVED,
+                true => 0,
+            };
+            if !clears {
+                for used in reads {
+                    if state & mask & register_bits(used.register()) != 0 {
+                        return true;
+                    }
+                }
+            }
+            for used in used.used_registers() {
+                if clears || matches!(used.access(), OpAccess::Write | OpAccess::ReadWrite) {
+                    state &= !register_bits(used.register());
+                }
+            }
+            if instruction.mnemonic() == Mnemonic::Int && state != 0 {
+                return true;
+            }
+            // What a call or an interrupt leaves is its result.
+            if matches!(
+                instruction.mnemonic(),
+                Mnemonic::Call | Mnemonic::Int | Mnemonic::Int3
+            ) {
+                state &= !UNPRESERVED;
+            }
+        }
+        for &next in &block.successors {
+            let entered = unwritten.get(&next).copied();
+            let joined = entered.unwrap_or(0) | state;
+            if entered != Some(joined) {
+                unwritten.insert(next, joined);
+                work.push(next);
+            }
+        }
+    }
+    false
 }
 
 /// Whether `instruction` has `bp` as an operand or in an address.

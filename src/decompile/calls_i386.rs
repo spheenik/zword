@@ -13,7 +13,7 @@ use crate::ir::{CallConvention, I386Basis, I386Call};
 
 use super::super::hir::{ArgLoc, CallSite, Function};
 use super::super::origin::InsnIx;
-use super::stack_words::{self, WordCount};
+use super::stack_words::{self, WordCount, Words};
 use super::{
     ArgPlace, Confidence, Frame, MAX_STACK_ARGUMENTS, RecoveredArg, Source, narrow_argument,
     register,
@@ -51,6 +51,7 @@ pub(super) fn arguments(
             return (args, source);
         };
         args.push(RecoveredArg {
+            store: None,
             place: ArgPlace::Register(var),
             value: narrow_argument(function, arg.value, calls_at),
             confidence,
@@ -66,7 +67,16 @@ pub(super) fn arguments(
         None => (WordCount::Guess(MAX_STACK_ARGUMENTS), Confidence::Low),
     };
     args.extend(stack_words::arguments(
-        function, site, frame, 4, 0, count, confidence,
+        function,
+        site,
+        frame,
+        Words {
+            bytes: 4,
+            base: 0,
+            count,
+            confidence,
+        },
+        &|_, _| None,
     ));
     (args, source)
 }

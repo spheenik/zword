@@ -36,6 +36,8 @@ use super::stack_arguments::StackWidths;
 pub(super) mod i386;
 #[path = "calls_stack_words.rs"]
 mod stack_words;
+#[path = "calls_x86_16.rs"]
+mod x86_16;
 
 /// Most stack arguments one call shows.
 pub const MAX_STACK_ARGUMENTS: usize = 12;
@@ -1647,6 +1649,10 @@ pub struct RecoveredArg {
     /// register, of which the printer shows the lane.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub float: Option<FloatLane>,
+    /// The store that wrote `value` to the stack word it is read from, where
+    /// a walk back over the stores found it.
+    #[serde(skip)]
+    pub store: Option<ValueId>,
 }
 
 /// What a floating-point argument or return register holds, by the width
@@ -3143,6 +3149,15 @@ pub fn entry_stack_offset(function: &Function, value: ValueId, sp: VarId) -> Opt
     }
 }
 
+/// The stack pointer at the call of `site`, as an offset from the one at
+/// function entry.
+pub(crate) fn sp_at_call(function: &Function, site: &CallSite, sp: VarId) -> Option<i64> {
+    site.args
+        .iter()
+        .find(|arg| arg.loc == ArgLoc::Register(sp))
+        .and_then(|arg| entry_stack_offset(function, arg.value, sp))
+}
+
 /// Stack bytes the function itself reads back or whose address it uses as
 /// a value. A slot among them is a local, not an outgoing argument.
 pub(crate) struct Frame {
@@ -3489,6 +3504,7 @@ fn read_arguments(
         let (arg, _) = (*entry)?;
         let ArgLoc::Register(var) = arg.loc;
         args.push(RecoveredArg {
+            store: None,
             place: ArgPlace::Register(var),
             float: None,
             value: narrow_argument(function, arg.value, calls_at),
@@ -3588,6 +3604,7 @@ fn closed_arguments(
         let (arg, _) = (*entry)?;
         let ArgLoc::Register(var) = arg.loc;
         args.push(RecoveredArg {
+            store: None,
             place: ArgPlace::Register(var),
             float: None,
             value: narrow_argument(function, arg.value, calls_at),
@@ -3645,6 +3662,7 @@ fn forwarded_arguments(
         }
         let ArgLoc::Register(var) = arg.loc;
         args.push(RecoveredArg {
+            store: None,
             place: ArgPlace::Register(var),
             float: None,
             value: arg.value,
@@ -3852,6 +3870,9 @@ fn arguments(
     if let CallConvention::I386(call) = convention {
         return i386::arguments(function, site, frame, call, calls_at);
     }
+    if let CallConvention::X86_16(call) = convention {
+        return x86_16::arguments(function, site, frame, call);
+    }
     let mips_o32 = convention == CallConvention::MipsO32;
     if mips_o32 && !matches!(site.target, Target::Direct { .. }) {
         return (Vec::new(), Source::Unknown);
@@ -3952,6 +3973,7 @@ fn arguments(
         if let Some((float, value, lane, uncertain)) = floats.get(index).copied().flatten() {
             let ArgLoc::Register(var) = float.loc;
             args.push(RecoveredArg {
+                store: None,
                 place: ArgPlace::Register(var),
                 value,
                 confidence: match source {
@@ -3970,6 +3992,7 @@ fn arguments(
         };
         let ArgLoc::Register(var) = arg.loc;
         args.push(RecoveredArg {
+            store: None,
             place: ArgPlace::Register(var),
             float: None,
             value: narrow_argument(function, arg.value, calls_at),
@@ -3997,6 +4020,7 @@ fn arguments(
             };
             let ArgLoc::Register(var) = arg.loc;
             args.push(RecoveredArg {
+                store: None,
                 place: ArgPlace::Register(var),
                 float: None,
                 value: narrow_argument(function, arg.value, calls_at),
@@ -4045,6 +4069,7 @@ fn arguments(
             break;
         };
         args.push(RecoveredArg {
+            store: None,
             place: ArgPlace::Stack {
                 offset: (base + slot_bytes * index as i64) as u32,
             },
@@ -4202,12 +4227,7 @@ fn outgoing_slots(
     call_boundaries: bool,
     stack: &StackEvidence<'_>,
 ) -> (Vec<Option<ValueId>>, bool) {
-    let Some(sp_at_call) = site
-        .args
-        .iter()
-        .find(|arg| arg.loc == ArgLoc::Register(frame.sp))
-        .and_then(|arg| entry_stack_offset(function, arg.value, frame.sp))
-    else {
+    let Some(sp_at_call) = sp_at_call(function, site, frame.sp) else {
         return (Vec::new(), false);
     };
     let mips_o32 = convention == CallConvention::MipsO32;
@@ -4478,6 +4498,7 @@ fn callee_stack_arguments(
         if let Some((float, value, lane, _)) = floats.get(index).copied().flatten() {
             let ArgLoc::Register(var) = float.loc;
             shown.push(RecoveredArg {
+                store: None,
                 place: ArgPlace::Register(var),
                 value,
                 confidence: Confidence::Low,
@@ -4490,6 +4511,7 @@ fn callee_stack_arguments(
         };
         let ArgLoc::Register(var) = arg.loc;
         shown.push(RecoveredArg {
+            store: None,
             place: ArgPlace::Register(var),
             float: None,
             value: narrow_argument(function, arg.value, calls_at),
@@ -4501,6 +4523,7 @@ fn callee_stack_arguments(
             return;
         };
         shown.push(RecoveredArg {
+            store: None,
             place: ArgPlace::Stack {
                 offset: (base + slot_bytes * index as i64) as u32,
             },
@@ -4688,6 +4711,7 @@ fn sysv_float_arguments(
                 }
                 let ArgLoc::Register(var) = arg.loc;
                 integer_args.push(RecoveredArg {
+                    store: None,
                     place: ArgPlace::Register(var),
                     float: None,
                     value: arg.value,
@@ -4722,6 +4746,7 @@ fn sysv_float_arguments(
         let certain = !arg.spare && read & (1 << index) != 0;
         let ArgLoc::Register(var) = arg.loc;
         shown.push(RecoveredArg {
+            store: None,
             place: ArgPlace::Register(var),
             value,
             confidence: match () {
@@ -5005,6 +5030,7 @@ fn describe(
                 .iter()
                 .find(|arg| arg.loc == ArgLoc::Register(var))?;
             Some(RecoveredArg {
+                store: None,
                 place: ArgPlace::Register(var),
                 value: arg.value,
                 confidence: Confidence::Medium,
@@ -5062,6 +5088,7 @@ fn describe(
                     .iter()
                     .find(|arg| arg.loc == ArgLoc::Register(var))?;
                 Some(RecoveredArg {
+                    store: None,
                     place: ArgPlace::Register(var),
                     float: None,
                     value: arg.value,
@@ -5083,7 +5110,11 @@ fn describe(
             call_boundaries,
             &mut stack,
         );
-        if call_boundaries && !(prototype.is_some() && stack.incomplete) {
+        // The words of a 16-bit x86 call have their one place above.
+        if call_boundaries
+            && !matches!(site.convention, Some(CallConvention::X86_16(_)))
+            && !(prototype.is_some() && stack.incomplete)
+        {
             callee_stack_arguments(
                 function,
                 site,
@@ -5128,11 +5159,17 @@ fn describe(
     // Whether the count is an inference from the caller's writes or the
     // callee's reads, which the valid-C layer marks.
     // (A 32-bit x86 call's count from its callee's stack cleanup is that
-    // callee's own evidence, as before the layer.)
+    // callee's own evidence, as before the layer. A 16-bit x86 list is
+    // shown unmarked too: each of its words was pushed, but where no return
+    // removes them, how many there are is inferred from what the caller
+    // removes or the callee accesses.)
     let mut inferred_arity = valid_c
         && contract_arg.is_none()
         && objc_arc.is_none()
-        && !matches!(site.convention, Some(CallConvention::I386(_)))
+        && !matches!(
+            site.convention,
+            Some(CallConvention::I386(_) | CallConvention::X86_16(_))
+        )
         && (arity == Source::Summary
             || (arity == Source::Heuristic && !args.is_empty())
             || no_register_arguments);
@@ -5199,6 +5236,7 @@ fn describe(
         && (stack.incomplete
             || (!tail && unplaced_sysv_slots != 0)
             || i386::incomplete(site.convention, args.len())
+            || x86_16::incomplete(site.convention, args.len())
             || match arity {
                 Source::Prototype => prototype
                     .is_some_and(|prototype| args.len() < usize::from(prototype.parameters)),
@@ -5221,6 +5259,7 @@ fn describe(
                 .iter()
                 .find(|arg| arg.loc == ArgLoc::Register(var))?;
             Some(RecoveredArg {
+                store: None,
                 place: ArgPlace::Register(var),
                 float: None,
                 value: arg.value,
@@ -5240,6 +5279,7 @@ fn describe(
             .find(|arg| arg.loc == ArgLoc::Register(var))
     {
         args = vec![RecoveredArg {
+            store: None,
             place: ArgPlace::Register(var),
             value: arg.value,
             confidence: Confidence::High,
@@ -5702,6 +5742,7 @@ fn go_contract_input(
         .iter()
         .find(|arg| arg.loc == ArgLoc::Register(var))?;
     (held(function, arg) == Held::Set).then_some(RecoveredArg {
+        store: None,
         place: ArgPlace::Register(var),
         float: None,
         value: arg.value,
@@ -5925,8 +5966,8 @@ fn carry_return_registers(function: &Function, table: &mut CallTable, through_lo
         let Op::Call(site) = &function.value(id).op else {
             continue;
         };
-        // Not shown for 16-bit x86, whose arguments are all unknown: `ax`
-        // alone would read as the call's argument.
+        // Not for 16-bit x86, whose shown arguments are its stack words: `ax`
+        // would read as one of them.
         let Some(var) = site
             .convention
             .filter(|convention| !matches!(convention, CallConvention::X86_16(_)))
@@ -6096,6 +6137,7 @@ fn carry_return_registers(function: &Function, table: &mut CallTable, through_lo
         }
         if alone {
             table.calls[position as usize].carried = Some(RecoveredArg {
+                store: None,
                 place: ArgPlace::Register(var),
                 float: None,
                 value,

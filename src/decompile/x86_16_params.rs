@@ -79,15 +79,7 @@ fn words(
     }
     let base = i32::from(call.return_address_bytes);
     let word = stack_argument_slot_bytes(convention) as u16;
-    let mut read = 0;
-    for &(start, bytes) in &evidence.accesses {
-        let start = i32::from(start);
-        let end = start + i32::from(bytes);
-        if end > base {
-            // The last slot the byte range reaches.
-            read = read.max(((end - 1 - base) / i32::from(word)) as usize + 1);
-        }
-    }
+    let read = evidence.words_above(call.return_address_bytes);
     if read > MAX_STACK_PARAMETERS {
         return Err("a stack access lies beyond the supported parameter slots");
     }

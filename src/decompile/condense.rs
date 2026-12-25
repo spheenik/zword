@@ -39,12 +39,12 @@
 //! left-out or folded statement on the line that holds its place, in tree
 //! order: a folded call runs before the line that reads it.
 
-use super::calls::{CallTable, Frame, entry_stack_offset, stack_pointer};
+use super::calls::{CallTable, Frame, entry_stack_offset, sp_at_call, stack_pointer};
 use super::emit::{Kind, Node, Stmt, Tree, VarIx, printed_operands, terminator_operands};
 use super::hir::{
     BlockId, Class, Function, IntrinsicDef, Op, RetLoc, Target, Terminator, ValueId, VarId,
 };
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use crate::ir::{BinaryOp, CallConvention};
 use crate::ssa::Variable;
@@ -1117,14 +1117,31 @@ impl Planner<'_> {
                 .get(at)
                 .is_some_and(|&(range_start, _)| range_start < end)
         };
-        let mut next_call: Vec<Option<ValueId>> = Vec::new();
-        for block in &function.blocks {
+        // For 16-bit x86 the walk that recovered the arguments says which
+        // store each one was read from. Elsewhere the next call of the
+        // block is matched against the stores.
+        let x86_16 = matches!(convention, Some(CallConvention::X86_16(_)));
+        let recorded: HashSet<ValueId> = if x86_16 {
+            function
+                .blocks
+                .iter()
+                .flat_map(|block| &block.body)
+                .filter(|&&id| self.tree.kind.get(id as usize) == Some(&Kind::Effect))
+                .filter_map(|&id| self.calls.of_value(id))
+                .flat_map(|call| call.displayed_arguments())
+                .filter_map(|arg| arg.store)
+                .collect()
+        } else {
+            HashSet::new()
+        };
+        let mut next_call: Vec<Option<(usize, ValueId)>> = Vec::new();
+        for (block_index, block) in function.blocks.iter().enumerate() {
             // The first call at or after each position of the block.
             next_call.clear();
             next_call.resize(block.body.len() + 1, None);
             for (position, &id) in block.body.iter().enumerate().rev() {
                 next_call[position] = if matches!(function.value(id).op, Op::Call(_)) {
-                    Some(id)
+                    Some((position, id))
                 } else {
                     next_call[position + 1]
                 };
@@ -1144,44 +1161,67 @@ impl Planner<'_> {
                 if offset.saturating_add(bytes) > lowest_escape || loads_overlap(offset, bytes) {
                     continue;
                 }
+                // The stack pointer at a call that is printed, as an
+                // entry-relative offset.
+                let sp_at = |call: ValueId| {
+                    let Op::Call(site) = &function.value(call).op else {
+                        return None;
+                    };
+                    if self.tree.kind.get(call as usize) != Some(&Kind::Effect) {
+                        return None;
+                    }
+                    let held = sp_at_call(function, site, sp)?;
+                    Some((site, held))
+                };
+                let next = next_call[position + 1];
+                if x86_16 {
+                    // `push cs` before a near call of a far return is part
+                    // of the call.
+                    let part_of_call = next.is_some_and(|(at, call)| {
+                        at == position + 1
+                            && sp_at(call).is_some_and(|(site, held)| {
+                                pushes_cs(site.convention) && offset == held
+                            })
+                    });
+                    if part_of_call {
+                        self.plan.quiet[id as usize] = true;
+                    } else if recorded.contains(&id)
+                        && self.shown_to_every_call(id, block_index, position + 1)
+                    {
+                        self.plan.quiet[id as usize] = true;
+                        self.plan.quiet_argument_stores += 1;
+                    }
+                    continue;
+                }
                 // The next call of the block shows the value as a stack
                 // argument.
-                let Some(call) = next_call[position + 1] else {
+                let Some((_, call)) = next else {
                     continue;
                 };
-                // The stack pointer at the call, as an entry-relative offset:
-                // a stack argument's place is counted from there.
-                let Op::Call(site) = &function.value(call).op else {
-                    continue;
-                };
-                let Some(sp_at_call) = site
-                    .args
-                    .iter()
-                    .find(|arg| arg.loc == super::hir::ArgLoc::Register(sp))
-                    .and_then(|arg| entry_stack_offset(function, arg.value, sp))
-                else {
+                // Where the stack pointer at the call is, a stack
+                // argument's place is counted from there.
+                let Some((_, sp_at_call)) = sp_at(call) else {
                     continue;
                 };
                 // The very slot the argument is read from, with the value
                 // stored there: a store of the same value elsewhere in the
                 // frame is not what the call shows.
-                let shown = self.tree.kind.get(call as usize) == Some(&Kind::Effect)
-                    && self.calls.of_value(call).is_some_and(|recovered| {
-                        recovered
-                            .displayed_arguments()
-                            .iter()
-                            .any(|arg| match arg.place {
-                                super::calls::ArgPlace::Stack { offset: place } => {
-                                    // 68000 family: the store writes the
-                                    // swap of the argument the call shows.
-                                    (arg.value == v
-                                        || (convention == Some(CallConvention::M68kGcc)
-                                            && super::emit::whole_byte_swap(function, v)
-                                                == Some(arg.value)))
-                                        && sp_at_call.checked_add(i64::from(place)) == Some(offset)
-                                }
-                                super::calls::ArgPlace::Register(_) => false,
-                            })
+                let shown = self
+                    .calls
+                    .of_value(call)
+                    .iter()
+                    .flat_map(|recovered| recovered.displayed_arguments())
+                    .any(|arg| {
+                        let super::calls::ArgPlace::Stack { offset: place } = arg.place else {
+                            return false;
+                        };
+                        // 68000 family: the store writes the swap of the
+                        // argument the call shows.
+                        sp_at_call.checked_add(i64::from(place)) == Some(offset)
+                            && (arg.value == v
+                                || (convention == Some(CallConvention::M68kGcc)
+                                    && super::emit::whole_byte_swap(function, v)
+                                        == Some(arg.value)))
                     });
                 if shown {
                     self.plan.quiet[id as usize] = true;
@@ -1189,6 +1229,47 @@ impl Planner<'_> {
                 }
             }
         }
+    }
+
+    /// Whether every call that may see the word `store` wrote, on the paths
+    /// from `position` of block `block`, shows it as an argument or is
+    /// passed by the walk that found it: its own argument words are all
+    /// found. Where one does not, the store is what says the word is there.
+    fn shown_to_every_call(&self, store: ValueId, block: usize, position: usize) -> bool {
+        let function = self.function;
+        let mut entered = vec![false; function.blocks.len()];
+        let mut paths = vec![(block, position)];
+        while let Some((block, position)) = paths.pop() {
+            let block = &function.blocks[block];
+            let mut reaches_end = true;
+            for &id in block.body.iter().skip(position) {
+                if !matches!(function.value(id).op, Op::Call(_)) {
+                    continue;
+                }
+                let Some(call) = self.calls.of_value(id) else {
+                    return false;
+                };
+                if call
+                    .displayed_arguments()
+                    .iter()
+                    .any(|arg| arg.store == Some(store))
+                {
+                    reaches_end = false;
+                    break;
+                }
+                if call.arity == super::calls::Source::Unknown {
+                    return false;
+                }
+            }
+            if reaches_end {
+                for &next in &block.succs {
+                    if !std::mem::replace(&mut entered[next as usize], true) {
+                        paths.push((next as usize, 0));
+                    }
+                }
+            }
+        }
+        true
     }
 
     /// The exclusive-ors of a frame address with another value that serve
@@ -1496,6 +1577,15 @@ impl Planner<'_> {
             }
         }
     }
+}
+
+/// Whether a call of `convention` is a near one of a far return, with `cs`
+/// pushed just before it.
+fn pushes_cs(convention: Option<CallConvention>) -> bool {
+    matches!(
+        convention,
+        Some(CallConvention::X86_16(call)) if call.arguments_at() > 0
+    )
 }
 
 /// Byte ranges `(offset, bytes)` as sorted, disjoint `[start, end)` ranges.
