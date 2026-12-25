@@ -26,7 +26,6 @@ fn returns(return_bytes: u8, pops: u16, proven: bool) -> CalleeStack {
         return_bytes,
         pops,
         proven,
-        changes: 0,
     }
 }
 
@@ -288,12 +287,18 @@ fn words_read_back() {
         CalleeSummary {
             stack: returns(4, 6, true),
             slot: None,
+            changes: 0,
             uses_frame: false,
+            reach: 0,
+            reach_writes: false,
         },
         CalleeSummary {
             stack: returns(2, 0, false),
             slot: Some(BASE + 0x100),
+            changes: 5,
             uses_frame: true,
+            reach: 3,
+            reach_writes: true,
         },
         CalleeSummary {
             stack: CalleeStack::StackProbe {
@@ -301,17 +306,26 @@ fn words_read_back() {
                 proven: false,
             },
             slot: Some(BASE),
+            changes: 0,
             uses_frame: false,
+            reach: 0,
+            reach_writes: false,
         },
         CalleeSummary {
             stack: unknown("recursive"),
             slot: None,
+            changes: 0,
             uses_frame: false,
+            reach: 2,
+            reach_writes: false,
         },
         CalleeSummary {
             stack: CalleeStack::Contradicts("iret".to_owned()),
             slot: None,
+            changes: 0,
             uses_frame: false,
+            reach: 0,
+            reach_writes: false,
         },
     ] {
         assert_eq!(CalleeSummary::parse(&summary.words()), Some(summary));
@@ -450,4 +464,32 @@ fn a_call_of_the_next_instruction_is_no_call_across_the_wrap() {
     };
     assert_eq!(next_address(&record), BASE);
     assert_eq!(direct_callee(&record), None);
+}
+
+#[test]
+fn changes_are_taken_from_the_returns_with_sp_back_at_entry() {
+    let changes = |code: &[u8]| summary(code).effects().changes;
+    let si = 2;
+    // call bx; xor si,si; ret: past a call nothing says that this returns.
+    assert_eq!(changes(&[0xff, 0xd3, 0x33, 0xf6, 0xc3]), 0);
+    // push bp; mov bp,sp; call bx; mov sp,bp; pop bp; xor si,si; ret
+    let framed = [
+        0x55, 0x8b, 0xec, 0xff, 0xd3, 0x8b, 0xe5, 0x5d, 0x33, 0xf6, 0xc3,
+    ];
+    assert_eq!(changes(&framed), si);
+    // jz +3; xor si,si; ret; mov sp,bp; ret: changed at one return, nothing
+    // known at the other.
+    let mixed = [0x74, 3, 0x33, 0xf6, 0xc3, 0x8b, 0xe5, 0xc3];
+    assert_eq!(changes(&mixed), si);
+}
+
+#[test]
+fn an_sp_merely_unknown_at_a_return_contradicts_nothing() {
+    // mov sp,bp; ret
+    assert_eq!(stack(&[0x8b, 0xe5, 0xc3]), unknown("unknown-sp"));
+    // jz +2; push ax; ret; mov sp,bp; ret: the first return is one for sure.
+    assert_eq!(
+        stack(&[0x74, 2, 0x50, 0xc3, 0x8b, 0xe5, 0xc3]),
+        contradicts("computed-return")
+    );
 }

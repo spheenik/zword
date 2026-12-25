@@ -18,7 +18,7 @@ use crate::analysis::{
     analyze_function_with_profile,
 };
 use crate::image::Image;
-use crate::ir::{ControlTarget, Effect, x86_16_effects, x86_16_own_stack};
+use crate::ir::{ControlTarget, Effect, X86_16Callee, x86_16_effects, x86_16_own_stack};
 use crate::ne::NeRelocation;
 
 pub const CALLEE_STACK_WARNING_PREFIX: &str = "x86-16 callee stack: ";
@@ -51,9 +51,6 @@ pub enum CalleeStack {
         return_bytes: u8,
         pops: u16,
         proven: bool,
-        /// The registers the custom preserves that its code changes, as
-        /// bits of [`crate::ir::X86_16_CHANGEABLE`].
-        changes: u8,
     },
     /// The compiler runtime's stack probe: after the call, returned from
     /// near or `far`, `sp` is `ax` lower than before it. `bx` and `cx` are
@@ -62,6 +59,9 @@ pub enum CalleeStack {
     /// Its code says that no one convention holds for it, with how in one
     /// word: nothing is concluded from the call site either.
     Contradicts(String),
+    /// It jumps to a function of another module, by an instruction or
+    /// through a far jump stored in data.
+    Import,
     /// Not known, with why in one word.
     Unknown(String),
 }
@@ -75,31 +75,57 @@ pub struct CalleeSummary {
     /// static content, which the program may rewrite: what is read through it
     /// is never `proven`.
     pub slot: Option<u64>,
+    /// The registers the custom preserves that its code changes, as bits of
+    /// [`crate::ir::X86_16_CHANGEABLE`], at a return with `sp` back at its
+    /// entry value. It holds for the caller whatever `stack` says.
+    pub changes: u8,
     /// Its code uses the `bp` it is entered with for more than saving it.
     pub uses_frame: bool,
+    /// The words above its return address that its code is seen to access,
+    /// and whether it writes there.
+    pub reach: u16,
+    pub reach_writes: bool,
 }
 
 impl CalleeSummary {
+    /// What its code does to a caller.
+    pub(crate) fn effects(&self) -> X86_16Callee {
+        X86_16Callee {
+            changes: self.changes,
+            uses_frame: self.uses_frame,
+            reach: self.reach,
+            reach_writes: self.reach_writes,
+        }
+    }
+
     fn words(&self) -> Vec<String> {
         let mut words = match &self.stack {
             CalleeStack::Returns {
                 return_bytes,
                 pops,
                 proven,
-                changes,
             } => vec![
                 format!("ret={return_bytes}"),
                 format!("pops={pops}"),
                 if *proven { "proven" } else { "returns-agree" }.to_owned(),
-                format!("changes={changes}"),
             ],
             CalleeStack::StackProbe { far, proven } => vec![
                 format!("probe={}", if *far { "far" } else { "near" }),
                 if *proven { "proven" } else { "stored" }.to_owned(),
             ],
             CalleeStack::Contradicts(how) => vec![format!("contradicts={how}")],
+            CalleeStack::Import => vec!["import".to_owned()],
             CalleeStack::Unknown(reason) => vec![format!("unknown={reason}")],
         };
+        if self.changes > 0 {
+            words.push(format!("changes={}", self.changes));
+        }
+        if self.reach > 0 {
+            words.push(format!("reach={}", self.reach));
+        }
+        if self.reach_writes {
+            words.push("writes".to_owned());
+        }
         if self.uses_frame {
             words.push("uses-frame".to_owned());
         }
@@ -118,10 +144,29 @@ impl CalleeSummary {
             }
             None => None,
         };
-        let uses_frame = words.last() == Some(&"uses-frame");
-        if uses_frame {
-            words.pop();
-        }
+        let mut marked = |mark: &str| {
+            let marked = words.last() == Some(&mark);
+            if marked {
+                words.pop();
+            }
+            marked
+        };
+        let uses_frame = marked("uses-frame");
+        let reach_writes = marked("writes");
+        let reach = match words.last()?.strip_prefix("reach=") {
+            Some(reach) => {
+                words.pop();
+                reach.parse().ok()?
+            }
+            None => 0,
+        };
+        let changes = match words.last()?.strip_prefix("changes=") {
+            Some(changes) => {
+                words.pop();
+                changes.parse().ok()?
+            }
+            None => 0,
+        };
         let named = |word: &str, key: &str| {
             word.strip_prefix(key)
                 .filter(|value| !value.is_empty())
@@ -137,11 +182,12 @@ impl CalleeSummary {
                 far: probe == "probe=far",
                 proven: proven(basis, "stored")?,
             },
+            ["import"] => CalleeStack::Import,
             [word] => match named(word, "contradicts=") {
                 Some(how) => CalleeStack::Contradicts(how),
                 None => CalleeStack::Unknown(named(word, "unknown=")?),
             },
-            [bytes, pops, basis, changes] => CalleeStack::Returns {
+            [bytes, pops, basis] => CalleeStack::Returns {
                 return_bytes: match bytes {
                     "ret=2" => 2,
                     "ret=4" => 4,
@@ -149,14 +195,16 @@ impl CalleeSummary {
                 },
                 pops: pops.strip_prefix("pops=")?.parse().ok()?,
                 proven: proven(basis, "returns-agree")?,
-                changes: changes.strip_prefix("changes=")?.parse().ok()?,
             },
             _ => return None,
         };
         Some(Self {
             stack,
             slot,
+            changes,
             uses_frame,
+            reach,
+            reach_writes,
         })
     }
 }
@@ -255,7 +303,10 @@ fn summary_of(stack: CalleeStack) -> CalleeSummary {
     CalleeSummary {
         stack,
         slot: None,
+        changes: 0,
         uses_frame: false,
+        reach: 0,
+        reach_writes: false,
     }
 }
 
@@ -332,6 +383,22 @@ fn judge_uncached(image: &Image, at: u64, depth: u8) -> Judged {
     else {
         return data_slot(image, at);
     };
+    // A thunk to another module: the transfer through the pointer the
+    // loader patches.
+    if first
+        .pe_import
+        .as_deref()
+        .is_some_and(|transfer| !transfer.target.library.text.is_empty())
+        && matches!(
+            x86_16_effects(first)[..],
+            [Effect::Branch {
+                condition: None,
+                ..
+            }]
+        )
+    {
+        return Judged::Stack(summary_of(CalleeStack::Import));
+    }
     if let [
         Effect::Branch {
             target: ControlTarget::Direct { address },
@@ -371,7 +438,7 @@ fn data_slot(image: &Image, at: u64) -> Judged {
                     to: address,
                     stored: true,
                 },
-                Some(NeRelocation::Import { .. }) => unknown("import"),
+                Some(NeRelocation::Import { .. }) => Judged::Stack(summary_of(CalleeStack::Import)),
                 None => unknown("runtime-slot"),
             }
         }
@@ -401,6 +468,17 @@ fn classify(graph: &FunctionGraph, facts: &HashMap<u64, CalleeSummary>) -> Calle
             .filter(|record| evidence.opaque_with_frame.contains(&record.address))
             .filter_map(decode)
             .any(|instruction| names_frame(&instruction));
+    // What lies above the return address, where the returns say its size.
+    let above = returns.map_or(0, |(return_bytes, _)| i16::from(return_bytes));
+    let accessed = evidence
+        .accesses
+        .iter()
+        .map(|&(at, bytes)| at.saturating_add(bytes as i16))
+        .max()
+        .filter(|_| above > 0)
+        .map_or(0, |end| end.saturating_sub(above).max(0) as u16);
+    let reach = accessed.div_ceil(2);
+    let reach_writes = above > 0 && evidence.written_to > above;
     let contradicts = |how: &str| CalleeStack::Contradicts(how.to_owned());
     // Code the traversal did not reach could hold another return. What an
     // indirect call goes on to is reached.
@@ -412,7 +490,8 @@ fn classify(graph: &FunctionGraph, facts: &HashMap<u64, CalleeSummary>) -> Calle
     let stack = match returns {
         Err("no-return") => CalleeStack::Unknown("no-return".to_owned()),
         Err(how) => contradicts(how),
-        Ok(_) if !evidence.computed.is_empty() => contradicts("computed-return"),
+        Ok(_) if evidence.contradicts_a_return() => contradicts("computed-return"),
+        Ok(_) if !evidence.computed.is_empty() => CalleeStack::Unknown("unknown-sp".to_owned()),
         Ok((return_bytes, pops)) => CalleeStack::Returns {
             return_bytes,
             pops,
@@ -421,11 +500,13 @@ fn classify(graph: &FunctionGraph, facts: &HashMap<u64, CalleeSummary>) -> Calle
                 && evidence.unproven.is_empty()
                 && !evidence.open
                 && !evidence.unsure,
-            changes: evidence.changes,
         },
     };
     CalleeSummary {
+        changes: evidence.changes,
         uses_frame,
+        reach,
+        reach_writes,
         ..summary_of(stack)
     }
 }

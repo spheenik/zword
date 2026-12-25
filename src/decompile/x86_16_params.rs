@@ -24,7 +24,7 @@ pub(super) fn infer(ir: &FunctionIr, graph_partial: bool, summary: &mut Function
     let far = ir
         .x86_16_call
         .is_some_and(|call| call.return_address_bytes == 4);
-    let evidence = x86_16_stack_evidence(&ir.blocks, ir.entry, &|_| far);
+    let evidence = x86_16_stack_evidence(&ir.blocks, ir.entry, &|_| far, &ir.x86_16_opaque_calls);
     summary.x86_16 = true;
     summary.unproven_return = evidence.unproven.first().copied();
     summary.unshown_dx = evidence.unread_dx;

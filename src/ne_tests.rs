@@ -547,3 +547,67 @@ fn mutated_modules_never_panic_from_parse_to_pseudocode() {
     assert!(opened > 500, "{opened}");
     assert!(decompiled_count > 500, "{decompiled_count}");
 }
+
+#[test]
+fn a_pop_after_a_thunk_to_an_import_is_no_cleanup() {
+    // push ax; call near 9; pop cx; mov cx,0; retf; then the thunk at 9:
+    // jmp far KERNEL.91
+    let one = [
+        0x50, 0xe8, 0x05, 0x00, 0x59, 0xb9, 0, 0, 0xcb, 0xea, 0xff, 0xff, 0, 0,
+    ];
+    let file = module(
+        &[code(&one, vec![far(1, 0x0a, 1, 91)])],
+        (1, 0),
+        &["KERNEL"],
+        &[0, 0],
+    );
+    let image = open(&file).unwrap();
+    let limits = Limits {
+        max_instructions: 100,
+        max_blocks: 10,
+    };
+    let graph =
+        crate::analysis::analyze_function(&image, image.info.entry.unwrap(), limits).unwrap();
+    let profile =
+        crate::decompile::profile::for_graph(crate::decompile::profile::current(), &graph);
+    let ir = crate::ir::lift_function_for_profile(&graph, profile);
+    let call = &ir.blocks[0].instructions[1];
+    assert!(
+        matches!(call.effects.last(), Some(crate::ir::Effect::Opaque { .. })),
+        "{:?}\n{:?}",
+        call.effects,
+        graph.warnings
+    );
+}
+
+#[test]
+fn a_parameter_loaded_before_a_store_to_it_keeps_the_old_value() {
+    // push bp; mov bp,sp; then, each followed by pop bp; ret:
+    // mov ax,[bp+4]; mov word [bp+4],0; mov [0x60],ax
+    // mov bx,[bp+4]; mov word [bp+4],0; mov [0x60],bx
+    // mov bx,[bp+4]; mov byte [bp+5],0; mov [0x60],bx
+    for body in [
+        &[0x8b, 0x46, 4, 0xc7, 0x46, 4, 0, 0, 0xa3, 0x60, 0][..],
+        &[0x8b, 0x5e, 4, 0xc7, 0x46, 4, 0, 0, 0x89, 0x1e, 0x60, 0],
+        &[0x8b, 0x5e, 4, 0xc6, 0x46, 5, 0, 0x89, 0x1e, 0x60, 0],
+    ] {
+        let mut bytes = vec![0x55, 0x8b, 0xec];
+        bytes.extend(body);
+        bytes.extend([0x5d, 0xc3]);
+        let file = module(&[code(&bytes, Vec::new())], (1, 0), &[], &[]);
+        let image = open(&file).unwrap();
+        let limits = Limits {
+            max_instructions: 100,
+            max_blocks: 10,
+        };
+        let graph =
+            crate::analysis::analyze_function(&image, image.info.entry.unwrap(), limits).unwrap();
+        let text = decompiled(&graph);
+        let stored = text
+            .lines()
+            .position(|line| line.contains("stack_2") && line.trim_end().ends_with("= 0;"))
+            .expect(&text);
+        let after: Vec<&str> = text.lines().skip(stored + 1).collect();
+        assert!(!after.join("\n").contains("stack_2"), "{text}");
+    }
+}

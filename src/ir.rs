@@ -4,6 +4,7 @@
 //! Effects from one instruction commit together. Unsupported effects are explicit;
 //! consumers must never treat an opaque instruction as a no-op.
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use iced_x86::{ConditionCode, FlowControl, Instruction, Mnemonic, OpKind, Register};
@@ -2036,10 +2037,42 @@ pub struct X86_16Site {
     pub allocates: Option<u16>,
     /// What fixed all this.
     pub basis: I386Basis,
-    /// The registers of [`X86_16_CHANGEABLE`] the callee's code changes.
+    /// What the callee's code does beyond the convention.
+    pub callee: X86_16Callee,
+}
+
+/// What the code of one 16-bit x86 callee does to its caller, beyond what
+/// the convention of its calls says.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct X86_16Callee {
+    /// The registers of [`X86_16_CHANGEABLE`] it changes.
     pub changes: u8,
-    /// The callee reads or writes through the `bp` it is called with.
+    /// It reads or writes through the `bp` it is called with.
     pub uses_frame: bool,
+    /// The words above its return address that it accesses, as far as is
+    /// known, and whether it writes there.
+    pub reach: u16,
+    pub reach_writes: bool,
+}
+
+impl X86_16Callee {
+    /// Whether a call of it keeps the register `root`.
+    pub(crate) fn preserves(self, root: &str) -> bool {
+        x86_16_preserves(root)
+            && !X86_16_CHANGEABLE
+                .iter()
+                .enumerate()
+                .any(|(bit, &changed)| self.changes & (1 << bit) != 0 && root == changed)
+    }
+}
+
+/// What is known of the callee of a 16-bit x86 call that stays opaque.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+pub struct X86_16Opaque {
+    /// How far above `sp` before the call instruction the first word above
+    /// the callee's return address lies.
+    pub arguments_at: i16,
+    pub callee: X86_16Callee,
 }
 
 impl X86_16Call {
@@ -2062,14 +2095,9 @@ impl X86_16Call {
                 !(matches!(root, "x86_16_bx" | "x86_16_cx")
                     || root == "x86_16_dx" && self.return_address_bytes == 4)
             }
-            site => {
-                let changes = site.map_or(0, |site| site.changes);
-                x86_16_preserves(root)
-                    && !X86_16_CHANGEABLE
-                        .iter()
-                        .enumerate()
-                        .any(|(bit, &changed)| changes & (1 << bit) != 0 && root == changed)
-            }
+            site => site
+                .map_or_else(Default::default, |site| site.callee)
+                .preserves(root),
         }
     }
 }
@@ -4649,6 +4677,10 @@ pub struct FunctionIr {
     /// an `iret`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub x86_16_call: Option<X86_16Call>,
+    /// The known callees of the 16-bit x86 calls that stay opaque, by the
+    /// address of the call.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub x86_16_opaque_calls: BTreeMap<u64, X86_16Opaque>,
 }
 
 /// How many instructions with one mnemonic were lifted at each status.
@@ -5482,7 +5514,9 @@ fn lift_function_with_layers(
         })
         .collect();
     let mut x86_16_call = None;
-    if let Some((lifted, call)) = framed {
+    let mut x86_16_opaque_calls = BTreeMap::new();
+    if let Some((lifted, call, opaque_calls)) = framed {
+        x86_16_opaque_calls = opaque_calls;
         let count = |status| {
             lifted
                 .iter()
@@ -5520,6 +5554,7 @@ fn lift_function_with_layers(
         partial_count,
         opaque_count,
         x86_16_call,
+        x86_16_opaque_calls,
         lift_coverage: coverage
             .into_iter()
             .map(

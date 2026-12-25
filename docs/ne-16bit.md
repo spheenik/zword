@@ -270,29 +270,50 @@ What decides a call, in this order:
    call before or the start of the block. It may remove fewer only where the
    words left are pushes of `bp`, `si`, `di` or `ds`. A `pop` counts only where
    its register is written before it is read, with no transfer between, and
-   never for an imported callee. The callee is taken to return as it was called
+   never for an imported callee, whether it is called directly or through a
+   thunk (`jmp far IMPORT`). The callee is taken to return as it was called
    and to pop nothing;
 4. otherwise the call is opaque, and its text says why.
 
 A callee whose returns contradict each other or end otherwise (`pops-differ`,
 `mixed-returns`, `iret`, `computed-return`) is opaque whatever the caller does.
+`computed-return` is a return with `sp` known not to be at its entry value, or
+with the return address replaced; a return with `sp` merely unknown leaves the
+callee not known (`unknown-sp`), and the other evidence decides its call.
 
 All but the first are assumptions. So is what a call preserves. `cs` and `sp`
 are as above. A proven callee gives `bp`, `si`, `di`, `ds` and `ss` back; where
 a callee's code changes one of them, its call does too, and where the code
 does not tell, the register is taken as preserved by the custom of the
-compilers and the callee is not proven. `ax`, `bx`, `cx`, `dx`, `es` and the
+compilers and the callee is not proven. The code tells only at a return with
+`sp` back at its entry value: past a call that does not come back, the walk
+goes on into code that says nothing about the callee. `ax`, `bx`, `cx`, `dx`, `es` and the
 flags are lost. The probe's code says it changes only `bx`, `cx`, in its far
 form `dx`, and the flags; its call is still taken to change memory, and it is
 proven only where no jump through data leads to it. The `// assumes:` line
 counts the modelled calls of a function by basis.
 
+A call that stays opaque is handed the same addresses as a modelled one, and
+where its callee is a direct one with code to judge, what that code changes,
+whether it uses the caller's frame and how far it reaches hold for it too.
+
 The accesses of a function are unknown, and later returns unproven, where
 
-- a callee uses `bp` before it sets it, and so may reach the caller's frame;
+- a callee uses `bp` before it sets it, itself or through a copy such as
+  `push bp`, `pop bx`, and so may reach the caller's frame. `bp` moved by a
+  constant and back, as in the `inc bp` ... `dec bp` of a Windows far
+  prologue, is the caller's own again;
 - a call is made with `sp` above its entry value, before it or after it;
 - the address of a parameter, of the return address or of the saved `bp` is
-  stored, pushed as an argument or in a register at a call.
+  stored, pushed as an argument or in a register at a call. From the saved `bp`
+  and above, the callee may also write: the words from that address up, and
+  the whole frame where the address is below the return address, are no longer
+  trusted;
+- a stack address at an unknown place, as after a probe of unknown size, is
+  handed on;
+- a callee accesses further above its return address than the words the caller
+  pushed below its own entry `sp`, and so reaches the caller's return address
+  or parameters. Where it writes there, the words it covers are lost.
 
 Words below the `sp` a call returns with are gone. The callee may change its
 arguments: the words it pops, or those the caller removes afterwards, and where
@@ -304,7 +325,9 @@ are no longer trusted. That a callee stays inside the object it was given is an
 assumption, which the `// assumes:` line states.
 
 Where the model does not fit a function (`sp` differs between paths that join,
-or a return turns into a computed transfer), all its calls are opaque.
+or a return turns into a computed transfer that it is not with the calls left
+opaque), all its calls are opaque. A return that is a computed transfer either
+way leaves them modelled.
 
 ### What callees do to the stack
 
@@ -320,8 +343,13 @@ bounded depth.
   `ss` are each known to be given back or changed, `returns-agree` otherwise. A
   recursive function, and one whose calls reach beyond the depth, is not
   proven.
-- The registers among those five that the callee changes (`changes=`), and
-  whether it uses `bp` before it sets it (`uses-frame`).
+- The registers among those five that the callee changes (`changes=`), read at
+  its returns with `sp` back at its entry value, also where the callee's stack
+  effect is not known, and whether it uses `bp` before it sets it
+  (`uses-frame`).
+- How many words above its return address it accesses (`reach=`), and whether
+  it writes there (`writes`).
+- A callee that is, or jumps to, a function of another module is `import`.
 - Returns that disagree or end otherwise are `contradicts=` with the reason.
 - The compiler runtime's stack probe, near or far, recognised by its
   instructions: `sp` ends `ax` lower. Its failure path is not looked at.

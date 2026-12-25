@@ -1040,6 +1040,7 @@ fn straight_line(instructions: Vec<(LiftStatus, Vec<Effect>)>) -> FunctionIr {
         opaque_count: 0,
         lift_coverage: Vec::new(),
         x86_16_call: None,
+        x86_16_opaque_calls: Default::default(),
     }
 }
 

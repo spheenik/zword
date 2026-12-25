@@ -3125,22 +3125,33 @@ impl Printer<'_> {
         }
     }
 
-    /// `*(type*)address` as a token of the load or store `id`.
+    /// The incoming stack parameter `address` points at: its name, its
+    /// declared width and how many bytes into it. A 16-bit x86 address may
+    /// also be of the second byte of a parameter word; any other must be of
+    /// the parameter's first byte.
+    fn parameter_at(&self, address: ValueId) -> Option<(String, u16, i64)> {
+        let words = matches!(
+            self.summary.convention,
+            Some(crate::ir::CallConvention::X86_16(_))
+        );
+        let offset = super::calls::entry_stack_offset(self.function, address, self.stack_sp?)?;
+        self.stack_params.iter().find_map(|param| {
+            let at = offset - param.offset;
+            (0..if words { 2 } else { 1 })
+                .contains(&at)
+                .then(|| (param.name.clone(), param.bits, at))
+        })
+    }
+
     /// The incoming stack parameter a load of `bits` from `address` reads
     /// (the call-boundaries layer): its name and declared width, when the
     /// address is the parameter's first byte and the load is no wider.
     fn incoming_param(&self, address: ValueId, bits: u16) -> Option<(String, u16)> {
-        let sp = self.stack_sp?;
-        let offset = super::calls::entry_stack_offset(self.function, address, sp)?;
-        let param = self
-            .stack_params
-            .iter()
-            .find(|param| param.offset == offset)?;
-        (bits <= param.bits).then(|| (param.name.clone(), param.bits))
+        let (name, declared, at) = self.parameter_at(address)?;
+        (at == 0 && bits <= declared).then_some((name, declared))
     }
 
-    /// The 16-bit x86 parameter word the frame address `address` lies in,
-    /// and how many bytes into it.
+    /// [`Self::parameter_at`] of a 16-bit x86 function.
     fn parameter_bytes(&self, address: ValueId) -> Option<(String, i64)> {
         if !matches!(
             self.summary.convention,
@@ -3148,11 +3159,7 @@ impl Printer<'_> {
         ) {
             return None;
         }
-        let offset = super::calls::entry_stack_offset(self.function, address, self.stack_sp?)?;
-        self.stack_params.iter().find_map(|param| {
-            let at = offset - param.offset;
-            (0..2).contains(&at).then(|| (param.name.clone(), at))
-        })
+        self.parameter_at(address).map(|(name, _, at)| (name, at))
     }
 
     /// `&name`, or the address `at` bytes into the parameter.

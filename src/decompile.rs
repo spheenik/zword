@@ -2835,6 +2835,7 @@ mod tests {
             opaque_count: 0,
             lift_coverage: Vec::new(),
             x86_16_call: None,
+            x86_16_opaque_calls: Default::default(),
         };
         let ssa = build_ssa(&ir);
         let link = ssa.blocks[0].instructions[0].effects[0].writes[0];

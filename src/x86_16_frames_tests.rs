@@ -87,7 +87,7 @@ fn walk(ir: &FunctionIr) -> StackEvidence {
     let far = ir
         .x86_16_call
         .is_some_and(|call| call.return_address_bytes == 4);
-    x86_16_stack_evidence(&ir.blocks, ir.entry, &|_| far)
+    x86_16_stack_evidence(&ir.blocks, ir.entry, &|_| far, &ir.x86_16_opaque_calls)
 }
 
 /// The one call of `ir`, which is modelled.
@@ -338,7 +338,7 @@ fn a_callee_that_reads_its_callers_frame() {
     let code = [0x55, 0x8b, 0xec, 0xe8, 0xea, 0, 0x5d, 0xc3];
     // mov ax,[bp+4]; ret
     let ir = lifted(&code, &[0x8b, 0x46, 4, 0xc3]);
-    assert!(modelled(&ir).1.uses_frame);
+    assert!(modelled(&ir).1.callee.uses_frame);
     assert!(walk(&ir).unknown.is_some());
     // push bp; pop bp; ret: saving it uses nothing.
     assert_proven(&code, &[0x55, 0x5d, 0xc3]);
@@ -360,10 +360,15 @@ fn a_frame_pointer_handed_to_a_callee() {
 
 #[test]
 fn a_callee_that_changes_a_preserved_register() {
-    // xor bp,bp; ret: sp cannot be set from bp afterwards.
+    // xor bp,bp; ret: sp cannot be set from bp afterwards, with the call
+    // modelled or not.
     let ir = lifted(FRAMED_CALL, &[0x33, 0xed, 0xc3]);
-    let why = refused(&ir);
-    assert!(why.contains("computed transfer"), "{why}");
+    assert!(!calls(&ir).remove(0).unwrap().preserves("x86_16_bp"));
+    let ret = ir.blocks[0].instructions.last().unwrap();
+    assert!(
+        matches!(ret.effects.first(), Some(Effect::Opaque { reason }) if reason.contains("sp is not known")),
+        "{ret:?}"
+    );
     // mov si,5; call 0x100; mov ax,si; ret, around xor si,si; ret
     let code = [0xbe, 5, 0, 0xe8, 0xea, 0, 0x8b, 0xc6, 0xc3];
     let output = printed(&code, &[0x33, 0xf6, 0xc3]);
@@ -542,4 +547,204 @@ fn a_function_with_an_unknown_argument_list_is_not_complete() {
         crate::decompile::DecompilationStatus::Partial,
         "{output}"
     );
+}
+
+#[test]
+fn an_opaque_call_is_handed_addresses_like_a_modelled_one() {
+    // push bp; mov bp,sp; sub sp,4; mov [bp-2],ds; lea ax,[bp-4]; push ax;
+    // call bx; mov ds,[bp-2]; mov al,[0]; mov sp,bp; pop bp; ret
+    let code = [
+        0x55, 0x8b, 0xec, 0x83, 0xec, 4, 0x8c, 0x5e, 0xfe, 0x8d, 0x46, 0xfc, 0x50, 0xff, 0xd3,
+        0x8e, 0x5e, 0xfe, 0xa0, 0, 0, 0x8b, 0xe5, 0x5d, 0xc3,
+    ];
+    let evidence = walk(&lifted(&code, RET));
+    assert!(evidence.same_ds.is_empty() && evidence.loaded_access.is_some());
+    // The same, pushed where an earlier call has left sp unknown: call bx;
+    // lea ax,[bp-4]; push ax; xor ax,ax; call bx.
+    let code = [
+        0x55, 0x8b, 0xec, 0x83, 0xec, 4, 0x8c, 0x5e, 0xfe, 0xff, 0xd3, 0x8d, 0x46, 0xfc, 0x50,
+        0x33, 0xc0, 0xff, 0xd3, 0x8e, 0x5e, 0xfe, 0xa0, 0, 0, 0x8b, 0xe5, 0x5d, 0xc3,
+    ];
+    let evidence = walk(&lifted(&code, RET));
+    assert!(evidence.same_ds.is_empty() && evidence.loaded_access.is_some());
+}
+
+#[test]
+fn an_opaque_call_above_the_entry_sp_writes_over_the_return_address() {
+    // pop cx; call bx; ret
+    let ir = lifted(&[0x59, 0xff, 0xd3, 0xc3], RET);
+    let ret = ir.blocks[0].instructions.last().unwrap();
+    assert!(matches!(
+        ret.effects.first(),
+        Some(Effect::Opaque { reason }) if reason.contains("computed transfer")
+    ));
+}
+
+#[test]
+fn a_frame_pointer_moved_and_moved_back_is_the_callers_again() {
+    // The far prologue of Microsoft C for Windows: inc bp; push bp;
+    // mov bp,sp; mov ax,[bp+6]; pop bp; dec bp; retf
+    let code = [0x45, 0x55, 0x8b, 0xec, 0x8b, 0x46, 6, 0x5d, 0x4d, 0xcb];
+    let evidence = walk(&lifted(&code, RET));
+    assert!(
+        !evidence.uses_frame && evidence.changes == 0,
+        "{evidence:?}"
+    );
+    // With a call inside the frame: ...; call 0xf0; mov sp,bp; ...
+    let code = [
+        0x45, 0x55, 0x8b, 0xec, 0xe8, 0xe9, 0, 0x8b, 0xe5, 0x5d, 0x4d, 0xcb,
+    ];
+    assert_proven(&code, RET);
+    let evidence = walk(&lifted(&code, RET));
+    assert!(
+        !evidence.uses_frame && evidence.changes == 0,
+        "{evidence:?}"
+    );
+}
+
+#[test]
+fn a_copy_of_the_callers_bp_used_in_an_address_uses_the_frame() {
+    // push bp; pop bx; mov ax,ss:[bx+4]; ret
+    let evidence = walk(&lifted(&[0x55, 0x5b, 0x36, 0x8b, 0x47, 4, 0xc3], RET));
+    assert!(evidence.uses_frame, "{evidence:?}");
+    // mov bx,[bp]; mov ax,ss:[bx+4]; ret
+    let evidence = walk(&lifted(&[0x8b, 0x5e, 0, 0x36, 0x8b, 0x47, 4, 0xc3], RET));
+    assert!(evidence.uses_frame, "{evidence:?}");
+    // inc bp; mov ax,[bp+4]; dec bp; ret
+    let evidence = walk(&lifted(&[0x45, 0x8b, 0x46, 4, 0x4d, 0xc3], RET));
+    assert!(evidence.uses_frame, "{evidence:?}");
+}
+
+#[test]
+fn a_frame_base_handed_to_a_callee_gives_up_the_frame() {
+    // push bp; mov bp,sp; push ds; call 0xf0; mov ds,[bp-2]; mov al,[0];
+    // mov sp,bp; pop bp; ret
+    // The callee writes its caller's frame: mov word [bp-2],0x40; ret
+    let callee = [0xc7, 0x46, 0xfe, 0x40, 0, 0xc3];
+    let code = [
+        0x55, 0x8b, 0xec, 0x1e, 0xe8, 0xe9, 0, 0x8e, 0x5e, 0xfe, 0xa0, 0, 0, 0x8b, 0xe5, 0x5d, 0xc3,
+    ];
+    let evidence = walk(&lifted(&code, &callee));
+    assert!(
+        evidence.same_ds.is_empty() && !evidence.unproven.is_empty(),
+        "{evidence:?}"
+    );
+    // The frame pushed for a nested procedure: ...; push ds; push bp;
+    // call 0xf0; pop bp; mov ds,[bp-2]; ...
+    let code = [
+        0x55, 0x8b, 0xec, 0x1e, 0x55, 0xe8, 0xe8, 0, 0x5d, 0x8e, 0x5e, 0xfe, 0xa0, 0, 0, 0x8b,
+        0xe5, 0x5d, 0xc3,
+    ];
+    let evidence = walk(&lifted(&code, RET));
+    assert!(
+        evidence.same_ds.is_empty() && !evidence.unproven.is_empty(),
+        "{evidence:?}"
+    );
+}
+
+#[test]
+fn an_address_relative_to_an_unknown_sp_handed_on_escapes() {
+    // push bp; mov bp,sp; sub sp,2; mov [bp-2],ds; call bx; mov ax,sp;
+    // push ax; call bx; mov ds,[bp-2]; mov al,[0]; mov sp,bp; pop bp; ret
+    let code = [
+        0x55, 0x8b, 0xec, 0x83, 0xec, 2, 0x8c, 0x5e, 0xfe, 0xff, 0xd3, 0x8b, 0xc4, 0x50, 0xff,
+        0xd3, 0x8e, 0x5e, 0xfe, 0xa0, 0, 0, 0x8b, 0xe5, 0x5d, 0xc3,
+    ];
+    let evidence = walk(&lifted(&code, RET));
+    assert!(evidence.same_ds.is_empty(), "{evidence:?}");
+}
+
+#[test]
+fn a_callee_left_opaque_still_changes_what_its_code_changes() {
+    // push bp; mov bp,sp; call 0xf0; mov sp,bp; pop bp; ret 2
+    let code = [
+        0x55, 0x8b, 0xec, 0xe8, 0xea, 0, 0x8b, 0xe5, 0x5d, 0xc2, 2, 0,
+    ];
+    // xor bp,bp; then `ret`, or `retf`, which the near call does not fit.
+    for callee in [[0x33, 0xed, 0xc3], [0x33, 0xed, 0xcb]] {
+        let ir = lifted(&code, &callee);
+        let ret = ir.blocks[0].instructions.last().unwrap();
+        assert!(
+            matches!(ret.effects.first(), Some(Effect::Opaque { .. })),
+            "{ret:?}"
+        );
+    }
+}
+
+#[test]
+fn a_callee_reached_by_a_jump_changes_what_the_code_there_changes() {
+    // push bp; mov bp,sp; call 0xf0; mov sp,bp; pop bp; ret around
+    // jmp $+2; xor bp,bp; ret
+    let code = [0x55, 0x8b, 0xec, 0xe8, 0xea, 0, 0x8b, 0xe5, 0x5d, 0xc3];
+    let ir = lifted(&code, &[0xeb, 0, 0x33, 0xed, 0xc3]);
+    let ret = ir.blocks[0].instructions.last().unwrap();
+    assert!(
+        matches!(ret.effects.first(), Some(Effect::Opaque { .. })),
+        "{ret:?}"
+    );
+}
+
+#[test]
+fn a_callee_that_accesses_above_its_arguments_reaches_the_callers_own() {
+    // push bp; mov bp,sp; mov ax,[bp+6]; pop bp; ret
+    let reads = [0x55, 0x8b, 0xec, 0x8b, 0x46, 6, 0x5d, 0xc3];
+    // The same with mov word [bp+6],1
+    let writes = [0x55, 0x8b, 0xec, 0xc7, 0x46, 6, 1, 0, 0x5d, 0xc3];
+    let evidence = walk(&lifted(FRAMED_CALL, &reads));
+    assert!(
+        evidence.unknown.is_some() && evidence.unproven.is_empty(),
+        "{evidence:?}"
+    );
+    let evidence = walk(&lifted(FRAMED_CALL, &writes));
+    assert!(
+        evidence.unknown.is_some() && !evidence.unproven.is_empty(),
+        "{evidence:?}"
+    );
+}
+
+#[test]
+fn any_write_of_ax_ends_the_constant_a_probe_allocates() {
+    // mul bx, then bsf ax,bx, after mov ax,6
+    for (write, rel) in [(&[0xf7, 0xe3][..], 0xe5), (&[0x0f, 0xbc, 0xc3], 0xe4)] {
+        // push bp; mov bp,sp; mov ax,6; ...; call probe; mov sp,bp; pop bp; ret
+        let mut code = vec![0x55, 0x8b, 0xec, 0xb8, 6, 0];
+        code.extend(write);
+        code.extend([0xe8, rel, 0, 0x8b, 0xe5, 0x5d, 0xc3]);
+        let (_, site) = modelled(&lifted(&code, NEAR_PROBE));
+        assert!(
+            site.probe && site.allocates.is_none(),
+            "{write:02x?}: {site:?}"
+        );
+    }
+}
+
+#[test]
+fn a_depth_that_differs_without_any_call_is_not_laid_on_the_calls() {
+    // jz +1; push ax; call 0xf0; ret
+    let why = refused(&lifted(&[0x74, 1, 0x50, 0xe8, 0xea, 0, 0xc3], RET));
+    assert!(
+        why.contains("disagrees where paths join") && !why.contains("modeled"),
+        "{why}"
+    );
+}
+
+#[test]
+fn a_callee_that_is_not_known_to_return_changes_nothing_for_its_callers() {
+    // push bp; mov bp,sp; call 0xf0; mov sp,bp; pop bp; ret
+    // around call bx; xor bp,bp; ret
+    let code = [0x55, 0x8b, 0xec, 0xe8, 0xea, 0, 0x8b, 0xe5, 0x5d, 0xc3];
+    let ir = lifted(&code, &[0xff, 0xd3, 0x33, 0xed, 0xc3]);
+    let ret = ir.blocks[0].instructions.last().unwrap();
+    assert!(
+        matches!(ret.effects.first(), Some(Effect::Return { .. })),
+        "{ret:?}"
+    );
+}
+
+#[test]
+fn an_sp_the_modeled_calls_leave_unknown_is_not_called_a_computed_transfer() {
+    // jz +5; call 0xf0; jmp +4; mov sp,[0x100]; ret
+    let code = [0x74, 5, 0xe8, 0xeb, 0, 0xeb, 4, 0x8b, 0x26, 0, 1, 0xc3];
+    let why = refused(&lifted(&code, RET));
+    assert!(why.contains("sp at a return is not known"), "{why}");
 }

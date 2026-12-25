@@ -2,7 +2,7 @@
 //! stack frames and judged by the stack walk (`x86_16_stack`). The lift of a
 //! function and the summary of a callee are both this.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 use iced_x86::{
     Code, FlowControl, Instruction, InstructionInfoFactory, Mnemonic, OpAccess, OpKind, Register,
@@ -12,8 +12,8 @@ use super::x86_16_ir::{self, OwnReturns};
 use super::x86_16_stack::{self, StackEvidence};
 use super::{
     BinaryOp, CallConvention, ControlTarget, Effect, I386Basis, InstructionIr, IrBlock, LiftStatus,
-    Location, RegisterSlice, Value, X86_16_STACK_POINTER, X86_16Call, X86_16Site,
-    x86_16_segment_loaded,
+    Location, RegisterSlice, Value, X86_16_STACK_POINTER, X86_16Call, X86_16Callee, X86_16Opaque,
+    X86_16Site, x86_16_segment_loaded,
 };
 use crate::analysis::{Block, FunctionGraph, InstructionRecord};
 use crate::x86_16_calls::{CalleeStack, CalleeSummary, decode, next_address};
@@ -30,6 +30,7 @@ pub(super) struct Judged {
     blocks: Vec<IrBlock>,
     returns: OwnReturns,
     evidence: StackEvidence,
+    opaque_calls: BTreeMap<u64, X86_16Opaque>,
 }
 
 impl Judged {
@@ -39,7 +40,13 @@ impl Judged {
     /// A return `sp` is not back at its entry value at, or whose return
     /// address was replaced, is a computed transfer: unresolved, and no
     /// evidence of the return address.
-    pub(super) fn apply(mut self) -> (Vec<IrBlock>, Option<X86_16Call>) {
+    pub(super) fn apply(
+        mut self,
+    ) -> (
+        Vec<IrBlock>,
+        Option<X86_16Call>,
+        BTreeMap<u64, X86_16Opaque>,
+    ) {
         let computed = &self.evidence.computed;
         for instruction in self
             .blocks
@@ -67,7 +74,7 @@ impl Judged {
         }
         let computed: Vec<u64> = computed.iter().map(|&(at, _)| at).collect();
         self.returns.forget(&computed);
-        (self.blocks, self.returns.call())
+        (self.blocks, self.returns.call(), self.opaque_calls)
     }
 }
 
@@ -92,8 +99,7 @@ pub(super) fn judge(graph: &FunctionGraph, facts: &HashMap<u64, CalleeSummary>) 
                 .collect(),
         })
         .collect();
-    let walk =
-        |blocks: &[IrBlock]| x86_16_stack::evidence(blocks, graph.entry, &|at| returns.is_far(at));
+    let mut opaque_calls = BTreeMap::new();
     let mut modelled = blocks.clone();
     let mut decided = Vec::new();
     for (block_index, block) in graph.blocks.iter().enumerate() {
@@ -109,6 +115,10 @@ pub(super) fn judge(graph: &FunctionGraph, facts: &HashMap<u64, CalleeSummary>) 
                 continue;
             }
             let target = target.clone();
+            // Also for a modelled call: it may yet stay opaque.
+            if let Some(known) = known_callee(record, &target, facts) {
+                opaque_calls.insert(record.address, known);
+            }
             match decide(graph, block, index, &lifted[..index], &target, facts) {
                 Ok(call) => {
                     modelled[block_index].instructions[index].effects =
@@ -123,20 +133,32 @@ pub(super) fn judge(graph: &FunctionGraph, facts: &HashMap<u64, CalleeSummary>) 
             }
         }
     }
+    let walk = |blocks: &[IrBlock]| {
+        x86_16_stack::evidence(blocks, graph.entry, &|at| returns.is_far(at), &opaque_calls)
+    };
     let mut evidence = walk(&modelled);
     let mut failure = None;
     if !decided.is_empty() && (evidence.conflict || !evidence.computed.is_empty()) {
         let plain = walk(&blocks);
         failure = if evidence.conflict {
-            Some("the stack depth disagrees where paths join under the modeled calls")
-        } else if evidence
-            .computed
-            .iter()
-            .any(|(at, _)| plain.computed.iter().all(|(known, _)| known != at))
-        {
-            Some("a return is a computed transfer under the modeled calls")
+            Some(if plain.conflict {
+                "the stack depth disagrees where paths join"
+            } else {
+                "the stack depth disagrees where paths join under the modeled calls"
+            })
         } else {
-            None
+            let mut new = evidence
+                .computed
+                .iter()
+                .filter(|(at, _)| plain.computed.iter().all(|(known, _)| known != at))
+                .peekable();
+            if new.peek().is_none() {
+                None
+            } else if new.any(|&(_, why)| StackEvidence::contradicts(why)) {
+                Some("a return is a computed transfer under the modeled calls")
+            } else {
+                Some("sp at a return is not known under the modeled calls")
+            }
         };
         if failure.is_some() {
             evidence = plain;
@@ -154,6 +176,7 @@ pub(super) fn judge(graph: &FunctionGraph, facts: &HashMap<u64, CalleeSummary>) 
         blocks,
         returns,
         evidence,
+        opaque_calls,
     }
 }
 
@@ -199,6 +222,36 @@ pub(crate) fn own_stack(
     (judged.evidence, agreed, calls_proven)
 }
 
+/// What `facts` know of the callee of the call `record` to `target`.
+fn known_callee(
+    record: &InstructionRecord,
+    target: &ControlTarget,
+    facts: &HashMap<u64, CalleeSummary>,
+) -> Option<X86_16Opaque> {
+    let ControlTarget::Direct { address } = target else {
+        return None;
+    };
+    let callee = facts.get(address)?;
+    let call_bytes = decode(record).map(|call| call_bytes(call.code()))??;
+    let return_bytes = match callee.stack {
+        CalleeStack::Returns { return_bytes, .. } => return_bytes,
+        _ => call_bytes,
+    };
+    Some(X86_16Opaque {
+        arguments_at: i16::from(return_bytes) - i16::from(call_bytes),
+        callee: callee.effects(),
+    })
+}
+
+/// The bytes the call instruction `code` pushes.
+fn call_bytes(code: Code) -> Option<u8> {
+    match code {
+        Code::Call_rel16 | Code::Call_rm16 => Some(2),
+        Code::Call_ptr1616 | Code::Call_m1616 => Some(4),
+        _ => None,
+    }
+}
+
 /// The convention of the call at `index` of `block`, or why it is not fixed.
 /// `before` is what the block does ahead of it.
 fn decide(
@@ -209,10 +262,10 @@ fn decide(
     target: &ControlTarget,
     facts: &HashMap<u64, CalleeSummary>,
 ) -> Result<X86_16Call, String> {
-    let call_bytes: u8 = match decode(&block.instructions[index]).map(|call| call.code()) {
-        Some(Code::Call_rel16 | Code::Call_rm16) => 2,
-        Some(Code::Call_ptr1616 | Code::Call_m1616) => 4,
-        _ => return Err("the call form is not known".to_owned()),
+    let Some(call_bytes) =
+        decode(&block.instructions[index]).and_then(|call| call_bytes(call.code()))
+    else {
+        return Err("the call form is not known".to_owned());
     };
     // `push cs; call near` leaves what a far return takes.
     let pushed_cs = call_bytes == 2
@@ -226,21 +279,18 @@ fn decide(
         ControlTarget::Direct { address } => facts.get(address).map(|callee| (*address, callee)),
         ControlTarget::Indirect { .. } => None,
     };
-    let uses_frame = callee.is_some_and(|(_, callee)| callee.uses_frame);
-    let fixed = |return_address_bytes: u8, callee_pops, basis, allocates, probe: bool, changes| {
-        X86_16Call {
-            return_address_bytes,
-            site: Some(X86_16Site {
-                call_bytes,
-                callee_pops,
-                caller_removes: removes.filter(|_| !probe),
-                probe,
-                allocates,
-                basis,
-                changes,
-                uses_frame,
-            }),
-        }
+    let effects = callee.map_or_else(X86_16Callee::default, |(_, callee)| callee.effects());
+    let fixed = |return_address_bytes: u8, callee_pops, basis, allocates, probe: bool| X86_16Call {
+        return_address_bytes,
+        site: Some(X86_16Site {
+            call_bytes,
+            callee_pops,
+            caller_removes: removes.filter(|_| !probe),
+            probe,
+            allocates,
+            basis,
+            callee: effects,
+        }),
     };
     let basis = |proven: bool| {
         if proven {
@@ -251,6 +301,8 @@ fn decide(
     };
     let mismatch =
         |address: u64| format!("the call does not push what the returns of 0x{address:x} take");
+    // An import, called here or through a thunk.
+    let mut imported = block.instructions[index].pe_import.is_some();
     let unknown = match callee.map(|(address, callee)| (address, &callee.stack)) {
         Some((
             address,
@@ -258,20 +310,12 @@ fn decide(
                 return_bytes,
                 pops,
                 proven,
-                changes,
             },
         )) => {
             if return_bytes != call_bytes && !(pushed_cs && return_bytes == 4) {
                 return Err(mismatch(address));
             }
-            return Ok(fixed(
-                return_bytes,
-                pops,
-                basis(proven),
-                None,
-                false,
-                changes,
-            ));
+            return Ok(fixed(return_bytes, pops, basis(proven), None, false));
         }
         Some((address, &CalleeStack::StackProbe { far, proven })) => {
             let return_bytes = if far { 4 } else { 2 };
@@ -279,12 +323,16 @@ fn decide(
                 return Err(mismatch(address));
             }
             let allocates = constant_ax(before);
-            return Ok(fixed(return_bytes, 0, basis(proven), allocates, true, 0));
+            return Ok(fixed(return_bytes, 0, basis(proven), allocates, true));
         }
         Some((address, CalleeStack::Contradicts(how))) => {
             return Err(format!(
                 "the code of 0x{address:x} contradicts a call ({how})"
             ));
+        }
+        Some((address, CalleeStack::Import)) => {
+            imported = true;
+            format!("the callee 0x{address:x} is not known (import)")
         }
         Some((address, CalleeStack::Unknown(why))) => {
             format!("the callee 0x{address:x} is not known ({why})")
@@ -294,17 +342,11 @@ fn decide(
             ControlTarget::Indirect { .. } => "the target is imported or indirect".to_owned(),
         },
     };
-    let imported = block.instructions[index].pe_import.is_some();
     match cleanup {
         _ if pushed_cs => Err(format!("{unknown}, and `cs` is pushed for a near call")),
-        Some(cleanup) if cleanup.matches(&pushed_words(before), imported) => Ok(fixed(
-            call_bytes,
-            0,
-            I386Basis::CallerCleanup,
-            None,
-            false,
-            0,
-        )),
+        Some(cleanup) if cleanup.matches(&pushed_words(before), imported) => {
+            Ok(fixed(call_bytes, 0, I386Basis::CallerCleanup, None, false))
+        }
         Some(_) => Err(format!(
             "{unknown}, and what the caller removes after the call is not what its block pushed for it"
         )),
@@ -437,6 +479,9 @@ fn writes_register(effect: &Effect, root: &str) -> bool {
         | Effect::X86RotateCarry {
             destination: Location::Register { slice },
             ..
+        }
+        | Effect::X86BitCount {
+            destination: slice, ..
         } => slice.root == root,
         Effect::BoundedOpaque { registers, .. } => registers.iter().any(|name| name == root),
         Effect::X86WideMultiply {
