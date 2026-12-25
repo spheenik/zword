@@ -329,13 +329,25 @@ impl Listing<'_> {
                 )
             }
             Op::Result { of, index } => format!("result{index}({})", self.name(*of)),
-            Op::OpaqueEffect { reason, memory, .. } => {
-                let reason = function
-                    .symbols
-                    .get(*reason as usize)
-                    .map_or("", String::as_str)
-                    .replace(['"', '\\', '\n', '\r'], " ");
-                format!("opaque(\"{reason}\", memory = {memory})")
+            Op::OpaqueEffect {
+                reason,
+                memory,
+                x86_16,
+            } => {
+                let symbol = |symbol: u32| {
+                    function
+                        .symbols
+                        .get(symbol as usize)
+                        .map_or("", String::as_str)
+                        .replace(['"', '\\', '\n', '\r'], " ")
+                };
+                let reason = symbol(*reason);
+                let inputs: String = x86_16
+                    .iter()
+                    .flat_map(|statement| &statement.inputs)
+                    .map(|&(name, value)| format!(", {} = {}", symbol(name), self.name(value)))
+                    .collect();
+                format!("opaque(\"{reason}\", memory = {memory}{inputs})")
             }
         }
     }

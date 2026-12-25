@@ -17,16 +17,17 @@ use iced_x86::{
 };
 
 use crate::analysis::{
-    AnalysisProfile, AnalysisStatus, Block, FunctionGraph, InstructionRecord, Limits,
+    AnalysisProfile, AnalysisStatus, FunctionGraph, InstructionRecord, Limits,
     analyze_function_with_profile,
 };
 use crate::decompile::summary::MAX_STACK_PARAMETERS;
 use crate::image::Image;
 use crate::ir::{
-    ControlTarget, Effect, RegisterSlice, X86_16_ROOT_PREFIX, X86_16Callee, X86_16OwnStack,
-    x86_16_effects, x86_16_own_stack,
+    ControlTarget, Effect, RegisterSlice, StackEvidence, X86_16_ROOT_PREFIX, X86_16Callee,
+    X86_16OwnStack, x86_16_effects, x86_16_own_stack,
 };
 use crate::ne::NeRelocation;
+use crate::x86_16_flow::{self as flow, Flow};
 
 pub const CALLEE_STACK_WARNING_PREFIX: &str = "x86-16 callee stack: ";
 
@@ -105,11 +106,13 @@ pub struct CalleeSummary {
 /// them.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct RegisterReads {
-    /// Read by its own instructions, or, of [`UNPRESERVED`], by a callee.
+    /// Read by its own instructions or a known DOS service, or, of
+    /// [`UNPRESERVED`], by a callee.
     pub read: u16,
-    /// What a software interrupt of it may take. It is not passed up to a
-    /// caller, as what a handler reads is not known.
-    pub interrupt: u16,
+    /// What it may read, which is not shown: what an unknown software
+    /// interrupt of it may take, and what a `pop` from a slot that is not
+    /// known may have given back. It is not passed up to a caller.
+    pub maybe: u16,
 }
 
 impl CalleeSummary {
@@ -126,7 +129,7 @@ impl CalleeSummary {
             register_arguments: self
                 .register_arguments
                 .map_or(matches!(self.stack, CalleeStack::Returns { .. }), |reads| {
-                    reads.read | reads.interrupt != 0
+                    reads.read | reads.maybe != 0
                 }),
             interrupts: self.interrupts,
         }
@@ -169,8 +172,8 @@ impl CalleeSummary {
         if self.listed {
             words.push("listed".to_owned());
         }
-        if let Some(RegisterReads { read, interrupt }) = self.register_arguments {
-            words.push(format!("register-arguments={read},{interrupt}"));
+        if let Some(RegisterReads { read, maybe }) = self.register_arguments {
+            words.push(format!("register-arguments={read},{maybe}"));
         }
         if let Some(slot) = self.slot {
             words.push(format!("slot=0x{slot:x}"));
@@ -189,11 +192,11 @@ impl CalleeSummary {
         };
         let register_arguments = match words.last()?.strip_prefix("register-arguments=") {
             Some(reads) => {
-                let (read, interrupt) = reads.split_once(',')?;
+                let (read, maybe) = reads.split_once(',')?;
                 words.pop();
                 Some(RegisterReads {
                     read: read.parse().ok()?,
-                    interrupt: interrupt.parse().ok()?,
+                    maybe: maybe.parse().ok()?,
                 })
             }
             None => None,
@@ -573,12 +576,7 @@ fn classify(graph: &FunctionGraph, facts: &HashMap<u64, CalleeSummary>) -> Calle
         reach,
         reach_writes,
         listed,
-        register_arguments: Some(argument_reads(
-            graph,
-            facts,
-            &evidence.passed,
-            &service_inputs,
-        )),
+        register_arguments: Some(argument_reads(graph, facts, &evidence, &service_inputs)),
         interrupts: evidence.interrupts,
         ..summary_of(stack)
     }
@@ -608,7 +606,7 @@ const ARGUMENT_REGISTERS: [(Register, u16); 15] = [
 /// `dx` and `es`.
 const UNPRESERVED: u16 = 0x4ff;
 
-fn register_bits(register: Register) -> u16 {
+pub(crate) fn register_bits(register: Register) -> u16 {
     let register = match register {
         Register::EAX => Register::AX,
         Register::EBX => Register::BX,
@@ -644,106 +642,182 @@ fn slice_bits(slice: &RegisterSlice) -> u16 {
     }
 }
 
+/// The registers of [`ARGUMENT_REGISTERS`] that may still hold what the
+/// function was entered with, where [`argument_reads`] is.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+struct Unwritten {
+    /// Some path here has not written them.
+    proven: u16,
+    /// A `pop` from a slot that is not known may have given them one again.
+    maybe: u16,
+    /// Of those that may, the ones some path here has pushed.
+    pushed: u16,
+}
+
+impl Flow for Unwritten {
+    const UNREACHED: Self = Self {
+        proven: 0,
+        maybe: 0,
+        pushed: 0,
+    };
+
+    fn join(self, other: Self) -> Self {
+        Self {
+            proven: self.proven | other.proven,
+            maybe: self.maybe | other.maybe,
+            pushed: self.pushed | other.pushed,
+        }
+    }
+
+    // It holds what it held at the push: the `pop` wrote it, so it is not
+    // set here.
+    fn restore(&mut self, root: &str, saved: Self) {
+        let register = slice_bits(&RegisterSlice {
+            root: root.into(),
+            low_bit: 0,
+            bits: 16,
+        });
+        self.proven |= saved.proven & register;
+        self.maybe |= saved.maybe & register;
+    }
+}
+
+impl Unwritten {
+    fn write(&mut self, bits: u16) {
+        self.proven &= !bits;
+        self.maybe &= !bits;
+    }
+}
+
+impl RegisterReads {
+    /// `bits` are read where `state` is.
+    fn add(&mut self, state: Unwritten, bits: u16) {
+        self.read |= state.proven & bits;
+        self.maybe |= state.maybe & bits;
+    }
+}
+
+/// `xor ax, ax` and its kin write their register without reading it.
+pub(crate) fn clears(instruction: &Instruction) -> bool {
+    instruction.op_count() == 2
+        && instruction.op0_kind() == OpKind::Register
+        && instruction.op1_kind() == OpKind::Register
+        && instruction.op0_register() == instruction.op1_register()
+        && matches!(
+            instruction.mnemonic(),
+            Mnemonic::Xor | Mnemonic::Sub | Mnemonic::Sbb
+        )
+}
+
 /// What some path from the entry of `graph` may read of
 /// [`ARGUMENT_REGISTERS`] before writing it. Pushing one is no read, as it
-/// saves the register or makes room, unless the push is one of `passed`, the
-/// pushes of a counted argument word, and the register one of
-/// [`UNPRESERVED`]. A call reads what `facts` show its callee reads of those.
-/// A software interrupt may take any, or, at an address of `service_inputs`,
-/// the inputs of the DOS service it calls.
+/// saves the register or makes room, unless the push is one of
+/// `read_pushes`, whose word is read, and the register one of
+/// [`UNPRESERVED`], or one of `moved_pushes`, whose word goes to another
+/// register. A call reads what `facts` show its callee reads of those.
+/// At an address of `service_inputs` a software interrupt reads the inputs of
+/// the DOS service it calls; any other may take every one. A pop that
+/// `restored` shows to give a register back what a push saved leaves it as
+/// unwritten as it was at that push. One of `unknown_pops` may give back any
+/// word pushed before it, so where one of those was not written, what it
+/// writes may be that: read from there on, it is not proven to be.
 fn argument_reads(
     graph: &FunctionGraph,
     facts: &HashMap<u64, CalleeSummary>,
-    passed: &BTreeSet<u64>,
+    evidence: &StackEvidence,
     service_inputs: &BTreeMap<u64, Vec<RegisterSlice>>,
 ) -> RegisterReads {
-    // By block, the registers some path to it has not written.
-    let mut unwritten = HashMap::from([(graph.entry, 0x7ff_u16)]);
-    let mut work = vec![graph.entry];
-    let blocks: HashMap<u64, &Block> = graph
+    let StackEvidence {
+        read_pushes,
+        moved_pushes,
+        restored,
+        unknown_pops,
+        ..
+    } = evidence;
+    let blocks: Vec<flow::Block> = graph
         .blocks
         .iter()
-        .map(|block| (block.start, block))
+        .map(|block| flow::Block {
+            start: block.start,
+            successors: &block.successors,
+            addresses: block.instructions.iter().map(|at| at.address).collect(),
+        })
         .collect();
     let mut info = InstructionInfoFactory::new();
     let mut found = RegisterReads::default();
-    while let Some(start) = work.pop() {
-        let Some(block) = blocks.get(&start) else {
-            continue;
+    let entry = Unwritten {
+        proven: 0x7ff,
+        ..Unwritten::default()
+    };
+    flow::fixpoint(&blocks, graph.entry, entry, restored, |state, block, at| {
+        let record = &graph.blocks[block].instructions[at];
+        let Some(instruction) = decode(record) else {
+            return;
         };
-        let mut state = unwritten[&start];
-        for record in &block.instructions {
-            let Some(instruction) = decode(record) else {
-                continue;
-            };
-            let operands_equal = instruction.op_count() == 2
-                && instruction.op0_kind() == OpKind::Register
-                && instruction.op1_kind() == OpKind::Register
-                && instruction.op0_register() == instruction.op1_register();
-            // `xor ax, ax` and its kin write without reading.
-            let clears = operands_equal
-                && matches!(
-                    instruction.mnemonic(),
-                    Mnemonic::Xor | Mnemonic::Sub | Mnemonic::Sbb
-                );
-            let pushes = instruction.mnemonic() == Mnemonic::Push
-                && instruction.op0_kind() == OpKind::Register;
-            let used = info.info(&instruction);
-            let reads = used.used_registers().iter().filter(|used| {
-                matches!(
-                    used.access(),
-                    OpAccess::Read
-                        | OpAccess::CondRead
-                        | OpAccess::ReadWrite
-                        | OpAccess::ReadCondWrite
-                )
-            });
-            let mask = match pushes {
-                false => 0x7ff,
-                true if passed.contains(&record.address) => UNPRESERVED,
-                true => 0,
-            };
-            if !clears {
-                for used in reads {
-                    found.read |= state & mask & register_bits(used.register());
-                }
+        let clears = clears(&instruction);
+        let pushes =
+            instruction.mnemonic() == Mnemonic::Push && instruction.op0_kind() == OpKind::Register;
+        let used = info.info(&instruction);
+        let reads = used.used_registers().iter().filter(|used| {
+            matches!(
+                used.access(),
+                OpAccess::Read | OpAccess::CondRead | OpAccess::ReadWrite | OpAccess::ReadCondWrite
+            )
+        });
+        let mask = match pushes {
+            false => 0x7ff,
+            true if moved_pushes.contains(&record.address) => 0x7ff,
+            true if read_pushes.contains(&record.address) => UNPRESERVED,
+            true => 0,
+        };
+        if !clears {
+            for used in reads {
+                found.add(*state, mask & register_bits(used.register()));
             }
-            for used in used.used_registers() {
-                if clears || matches!(used.access(), OpAccess::Write | OpAccess::ReadWrite) {
-                    state &= !register_bits(used.register());
-                }
+        }
+        if pushes {
+            let bits = register_bits(instruction.op0_register());
+            state.pushed |= (state.proven | state.maybe) & bits;
+        }
+        for used in used.used_registers() {
+            if clears || matches!(used.access(), OpAccess::Write | OpAccess::ReadWrite) {
+                state.write(register_bits(used.register()));
             }
-            if instruction.mnemonic() == Mnemonic::Int {
-                let taken = service_inputs.get(&record.address).map_or(0x7ff, |inputs| {
-                    inputs
+        }
+        if unknown_pops.contains(&record.address) && state.pushed != 0 {
+            if instruction.op0_kind() == OpKind::Register {
+                state.maybe |= register_bits(instruction.op0_register());
+            } else {
+                found.maybe |= state.pushed;
+            }
+        }
+        if instruction.mnemonic() == Mnemonic::Int {
+            // The documented inputs of a known service are read as an
+            // instruction reads them.
+            match service_inputs.get(&record.address) {
+                Some(inputs) => {
+                    let taken = inputs
                         .iter()
-                        .fold(0, |bits, input| bits | slice_bits(input))
-                });
-                found.interrupt |= state & taken;
-            }
-            if let Some(reads) = direct_callee(record)
-                .and_then(|target| facts.get(&target))
-                .and_then(|callee| callee.register_arguments)
-            {
-                found.read |= state & reads.read & UNPRESERVED;
-            }
-            // What a call or an interrupt leaves is its result.
-            if matches!(
-                instruction.mnemonic(),
-                Mnemonic::Call | Mnemonic::Int | Mnemonic::Int3
-            ) {
-                state &= !UNPRESERVED;
+                        .fold(0, |bits, input| bits | slice_bits(input));
+                    found.add(*state, taken);
+                }
+                None => found.maybe |= state.proven | state.maybe,
             }
         }
-        for &next in &block.successors {
-            let entered = unwritten.get(&next).copied();
-            let joined = entered.unwrap_or(0) | state;
-            if entered != Some(joined) {
-                unwritten.insert(next, joined);
-                work.push(next);
-            }
+        if let Some(reads) = direct_callee(record)
+            .and_then(|target| facts.get(&target))
+            .and_then(|callee| callee.register_arguments)
+        {
+            found.add(*state, reads.read & UNPRESERVED);
         }
-    }
+        // What a call or an interrupt leaves is its result.
+        if matches!(
+            instruction.mnemonic(),
+            Mnemonic::Call | Mnemonic::Int | Mnemonic::Int3
+        ) {
+            state.write(UNPRESERVED);
+        }
+    });
     found
 }
 

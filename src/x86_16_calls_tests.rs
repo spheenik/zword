@@ -305,7 +305,7 @@ fn words_read_back() {
             listed: false,
             register_arguments: Some(RegisterReads {
                 read: 3,
-                interrupt: 1216,
+                maybe: 1216,
             }),
             interrupts: true,
         },
@@ -575,6 +575,34 @@ fn a_pushed_register_passed_to_a_call_is_read() {
 }
 
 #[test]
+fn a_pushed_register_loaded_back_is_read() {
+    let takes = |code: &[u8]| summary(code).effects().register_arguments;
+    // push bp; mov bp,sp; push ax; mov bx,[bp-2]; mov sp,bp; pop bp; ret
+    assert!(takes(&[
+        0x55, 0x8b, 0xec, 0x50, 0x8b, 0x5e, 0xfe, 0x8b, 0xe5, 0x5d, 0xc3
+    ]));
+    // The same, one byte of it.
+    assert!(takes(&[
+        0x55, 0x8b, 0xec, 0x50, 0x8a, 0x5e, 0xfe, 0x8b, 0xe5, 0x5d, 0xc3
+    ]));
+    // push dx; pop es; ret
+    assert!(takes(&[0x52, 0x07, 0xc3]));
+    // jc +3; push ax; jmp +1; push dx; pop es; ret: either may be loaded.
+    assert!(takes(&[0x72, 3, 0x50, 0xeb, 1, 0x52, 0x07, 0xc3]));
+    // jc +3; push ax; jmp +2; push 5; pop bx; ret
+    assert!(takes(&[0x72, 3, 0x50, 0xeb, 2, 0x6a, 5, 0x5b, 0xc3]));
+    // push ax; add sp,2; ret
+    assert!(!takes(&[0x50, 0x83, 0xc4, 2, 0xc3]));
+    // push ax; pop ax; ret
+    assert!(!takes(&[0x50, 0x58, 0xc3]));
+    // push bp; mov bp,sp; push ax; mov word [bp-2],1; mov bx,[bp-2];
+    // mov sp,bp; pop bp; ret
+    assert!(!takes(&[
+        0x55, 0x8b, 0xec, 0x50, 0xc7, 0x46, 0xfe, 1, 0, 0x8b, 0x5e, 0xfe, 0x8b, 0xe5, 0x5d, 0xc3
+    ]));
+}
+
+#[test]
 fn a_stored_callee_without_register_evidence_is_not_taken_to_take_none() {
     let stored = r#"{"changes":0,"uses_frame":false,"reach":0,"reach_writes":false}"#;
     let callee: crate::ir::X86_16Callee = serde_json::from_str(stored).unwrap();
@@ -597,7 +625,7 @@ fn a_call_reads_what_its_callee_does_not_keep() {
             .register_arguments
             .unwrap()
     };
-    let reads = |read, interrupt| RegisterReads { read, interrupt };
+    let reads = |read, maybe| RegisterReads { read, maybe };
     // mov [0x60],ax; ret and mov [0x60],si; ret
     let reads_ax: &[u8] = &[0xa3, 0x60, 0, 0xc3];
     let reads_si: &[u8] = &[0x89, 0x36, 0x60, 0, 0xc3];
@@ -610,6 +638,12 @@ fn a_call_reads_what_its_callee_does_not_keep() {
     );
     // call 0x100; ret: si is kept by convention, so it is not passed up.
     assert_eq!(takes(&[0xe8, 0xed, 0, 0xc3], reads_si), reads(0, 0));
+    // call 0x100; ret, of mov ah,9; int 0x21; ret: the service's documented
+    // dx is read.
+    assert_eq!(
+        takes(&[0xe8, 0xed, 0, 0xc3], &[0xb4, 9, 0xcd, 0x21, 0xc3]),
+        reads(192, 0)
+    );
     // int 0x60; ret: what the handler reads is not known, and not passed up.
     assert_eq!(
         takes(&[0xe8, 0xed, 0, 0xc3], &[0xcd, 0x60, 0xc3]),
@@ -624,21 +658,21 @@ fn a_known_dos_service_narrows_what_an_interrupt_takes() {
         summarize(&image, BASE + 0x10, SUMMARY_DEPTH)
             .register_arguments
             .unwrap()
-            .interrupt
     };
+    let reads = |read, maybe| RegisterReads { read, maybe };
     // int 21h; ret
-    assert_eq!(takes(&[0xcd, 0x21, 0xc3]), 0x7ff);
+    assert_eq!(takes(&[0xcd, 0x21, 0xc3]), reads(0, 0x7ff));
     // mov ah,9; int 21h; ret: dx, and ds, which passes no argument.
-    assert_eq!(takes(&[0xb4, 9, 0xcd, 0x21, 0xc3]), 192);
+    assert_eq!(takes(&[0xb4, 9, 0xcd, 0x21, 0xc3]), reads(192, 0));
     // mov ax,0x2500; int 21h; ret: al is set, so dx alone is left.
-    assert_eq!(takes(&[0xb8, 0, 0x25, 0xcd, 0x21, 0xc3]), 192);
+    assert_eq!(takes(&[0xb8, 0, 0x25, 0xcd, 0x21, 0xc3]), reads(192, 0));
     // mov ah,0x3e; int 21h; ret
-    assert_eq!(takes(&[0xb4, 0x3e, 0xcd, 0x21, 0xc3]), 12);
+    assert_eq!(takes(&[0xb4, 0x3e, 0xcd, 0x21, 0xc3]), reads(12, 0));
     // mov ah,9; lahf; int 21h; ret: an instruction that is not modeled may
     // have written ah.
-    assert_eq!(takes(&[0xb4, 9, 0x9f, 0xcd, 0x21, 0xc3]), 0x7fd);
+    assert_eq!(takes(&[0xb4, 9, 0x9f, 0xcd, 0x21, 0xc3]), reads(0, 0x7fd));
     // mov ah,0x99; int 21h; ret: an unlisted service.
-    assert_eq!(takes(&[0xb4, 0x99, 0xcd, 0x21, 0xc3]), 0x7fd);
+    assert_eq!(takes(&[0xb4, 0x99, 0xcd, 0x21, 0xc3]), reads(0, 0x7fd));
 }
 
 #[test]
@@ -657,4 +691,80 @@ fn a_parameter_list_is_known_where_every_access_is() {
     assert_eq!(listed(&[0xc2, 2, 0]), (true, 0));
     // push bp; mov bp, sp; add bp, ax; mov ax, [bp+4]; pop bp; ret
     assert!(!listed(&[0x55, 0x8b, 0xec, 0x03, 0xe8, 0x8b, 0x46, 4, 0x5d, 0xc3]).0);
+}
+
+#[test]
+fn a_register_popped_back_holds_what_it_was_entered_with() {
+    let read = |code: &[u8]| summary(code).register_arguments.unwrap().read;
+    // push ax; mov ax,1; pop ax; mov bx,ax; ret
+    assert_eq!(read(&[0x50, 0xb8, 1, 0, 0x58, 0x89, 0xc3, 0xc3]), 3);
+    // push cx; mov cx,1; mov [0x60],cx; pop cx; ret
+    assert_eq!(
+        read(&[0x51, 0xb9, 1, 0, 0x89, 0x0e, 0x60, 0, 0x59, 0xc3]),
+        0
+    );
+    // mov ax,1; push ax; pop ax; mov bx,ax; ret
+    assert_eq!(read(&[0xb8, 1, 0, 0x50, 0x58, 0x89, 0xc3, 0xc3]), 0);
+}
+
+#[test]
+fn a_pop_from_an_unknown_slot_may_give_a_register_back() {
+    let reads = |code: &[u8]| summary(code).register_arguments.unwrap();
+    // push ax; call [0x70]; pop ax; mov [0x60],ax; ret
+    let popped = reads(&[0x50, 0xff, 0x16, 0x70, 0, 0x58, 0xa3, 0x60, 0, 0xc3]);
+    assert_eq!((popped.read, popped.maybe), (0, 3));
+    // push ax; call [0x70]; pop dx; mov [0x60],dx; ret: into another register.
+    let moved = reads(&[0x50, 0xff, 0x16, 0x70, 0, 0x5a, 0x89, 0x16, 0x60, 0, 0xc3]);
+    assert_eq!((moved.read, moved.maybe), (0, 192));
+    // push ax; call [0x70]; pop word [0x60]; ret
+    let stored = reads(&[0x50, 0xff, 0x16, 0x70, 0, 0x8f, 0x06, 0x60, 0, 0xc3]);
+    assert_eq!((stored.read, stored.maybe), (0, 3));
+    // mov ax,1; push ax; call [0x70]; pop ax; mov [0x60],ax; ret: nothing that
+    // the function was entered with is pushed.
+    let written = reads(&[
+        0xb8, 1, 0, 0x50, 0xff, 0x16, 0x70, 0, 0x58, 0xa3, 0x60, 0, 0xc3,
+    ]);
+    assert_eq!(written, RegisterReads::default());
+    // push ax; call [0x70]; pop ax; ret: not read.
+    assert_eq!(
+        reads(&[0x50, 0xff, 0x16, 0x70, 0, 0x58, 0xc3]),
+        RegisterReads::default()
+    );
+}
+
+#[test]
+fn a_pop_of_a_word_pushed_past_a_call_is_known() {
+    // call [0x70]; push di; pop word [0x60]; ret, after a push of si.
+    let code = [0x56, 0xff, 0x16, 0x70, 0, 0x57, 0x8f, 0x06, 0x60, 0, 0xc3];
+    assert_eq!(
+        summary(&code).register_arguments,
+        Some(RegisterReads::default())
+    );
+}
+
+#[test]
+fn a_pop_right_after_a_push_takes_that_word() {
+    // push si; sub sp,dx; push ss; pop es; mov bx,es:[0x60]; ret
+    let code = [
+        0x56, 0x29, 0xd4, 0x16, 0x07, 0x26, 0x8b, 0x1e, 0x60, 0, 0xc3,
+    ];
+    assert_eq!(summary(&code).register_arguments.unwrap().maybe, 0);
+}
+
+#[test]
+fn a_pushed_register_loaded_into_another_is_read() {
+    // push si; pop bx; mov ax,[bx]; ret
+    let moved = [0x56, 0x5b, 0x8b, 0x07, 0xc3];
+    // push bp; mov bp,sp; push si; mov ax,[bp-2]; mov sp,bp; pop bp; ret
+    let loaded = [
+        0x55, 0x8b, 0xec, 0x56, 0x8b, 0x46, 0xfe, 0x8b, 0xe5, 0x5d, 0xc3,
+    ];
+    for code in [&moved[..], &loaded] {
+        assert_eq!(summary(code).register_arguments.unwrap().read, 256);
+    }
+    // ... mov si,[bp-2] restores it.
+    let restored = [
+        0x55, 0x8b, 0xec, 0x56, 0x8b, 0x76, 0xfe, 0x8b, 0xe5, 0x5d, 0xc3,
+    ];
+    assert_eq!(summary(&restored).register_arguments.unwrap().read, 0);
 }

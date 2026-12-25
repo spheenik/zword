@@ -1639,6 +1639,7 @@ pub(crate) fn build_options(profile: &SemanticProfile) -> BuildOptions {
         call_results: profile.passes.contains(PassSet::CALLS),
         aarch64_ccmp_flags: profile.has_readable_structure(),
         arm32_svc_registers: profile.has_svc_registers(),
+        x86_16_own_unknowns: profile.has_x86_16_frames(),
         ..BuildOptions::default()
     }
 }

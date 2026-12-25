@@ -93,8 +93,9 @@ fn base(call: X86_16Call) -> Option<u32> {
 }
 
 /// How the walk goes on beyond the earlier call `value`: its own words are
-/// known, all its callee accesses above the return address is known to lie
-/// among them, and no frame address is about by which it could reach further.
+/// known, what its callee accesses above the return address is known, and no
+/// frame address is about by which it could reach further. A call whose
+/// callee accesses more than its words has none.
 fn pass(function: &Function, frame: &Frame, value: ValueId, depth: u8) -> Option<Passed> {
     let Op::Call(site) = &function.value(value).op else {
         return None;
@@ -109,10 +110,7 @@ fn pass(function: &Function, frame: &Frame, value: ValueId, depth: u8) -> Option
         || modelled.probe
         || modelled.callee.uses_frame
         // Of an indirect or unlisted callee the accesses are not known.
-        || modelled
-            .callee
-            .accessed_words()
-            .is_none_or(|reach| reach > u16::from(count))
+        || modelled.callee.accessed_words().is_none()
     {
         return None;
     }

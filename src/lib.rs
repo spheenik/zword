@@ -252,6 +252,7 @@ pub mod wasm_sweep;
 // checks themselves are Windows only.
 pub mod windows_path_trust;
 pub mod x86_16_calls;
+mod x86_16_flow;
 pub mod x86_32_abi;
 pub mod xbe;
 pub mod xdvdfs;

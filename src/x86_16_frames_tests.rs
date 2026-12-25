@@ -165,7 +165,7 @@ fn a_caller_that_removes_words() {
     assert_followed(&by_pop);
     // push ax; call bx; add sp,4; ret: more than was pushed.
     let more = lifted(&[0x50, 0xff, 0xd3, 0x83, 0xc4, 4, 0xc3], RET);
-    assert!(refused(&more).contains("not what its block pushed"));
+    assert!(refused(&more).contains("not what was pushed"));
     // push ax; call bx; mov sp,bp; ret
     let none = lifted(&[0x50, 0xff, 0xd3, 0x8b, 0xe5, 0xc3], RET);
     assert!(refused(&none).contains("removes nothing"));
@@ -835,6 +835,37 @@ fn a_call_without_a_cleanup_passes_what_its_callee_reads() {
     assert_eq!(passed(&code, READS_ONE), None);
 }
 
+#[test]
+fn a_register_popped_back_is_a_save_only_where_it_is_read() {
+    let listed = Some((1, X86_16WordsSource::CalleeList));
+    // push cx; push ax; call 0x100; mov si,ax; pop cx; pop cx; ...: the
+    // second `pop cx` removes a second argument, unless cx is read.
+    let code = |tail: &[u8]| {
+        let mut code = vec![0x51, 0x50, 0xe8, 0xeb, 0, 0x8b, 0xf0, 0x59, 0x59];
+        code.extend(tail);
+        code
+    };
+    assert_eq!(passed(&code(RET), READS_ONE), None);
+    // mov cx,0; ret
+    assert_eq!(passed(&code(&[0xb9, 0, 0, 0xc3]), READS_ONE), None);
+    // xor cx,cx; sbb cx,cx: they write it without reading it.
+    assert_eq!(passed(&code(&[0x31, 0xc9, 0xc3]), READS_ONE), None);
+    assert_eq!(passed(&code(&[0x19, 0xc9, 0xc3]), READS_ONE), None);
+    // mov ax,cx; ret
+    assert_eq!(passed(&code(&[0x8b, 0xc1, 0xc3]), READS_ONE), listed);
+    // jz +1; ret; mov al,ch; ret: read on one path.
+    assert_eq!(
+        passed(&code(&[0x74, 1, 0xc3, 0x8a, 0xc5, 0xc3]), READS_ONE),
+        listed
+    );
+    // push cx; push ax; call bx; add sp,2; pop cx; mov cx,0; ret: the same
+    // under the caller's cleanup.
+    let code = [
+        0x51, 0x50, 0xff, 0xd3, 0x83, 0xc4, 2, 0x59, 0xb9, 0, 0, 0xc3,
+    ];
+    refused(&lifted(&code, RET));
+}
+
 /// `push bp; mov bp,sp`, `body`, `pop bp; ret`, with the near calls of
 /// `body` given as `call(offset)`.
 fn framed(body: &[&[u8]]) -> Vec<u8> {
@@ -956,7 +987,7 @@ fn the_walk_passes_a_callee_that_removes_its_words() {
     assert!(calls.iter().any(|line| line.contains("(0x22)")), "{text}");
     assert!(calls.iter().any(|line| line.contains(", 0x11)")), "{text}");
     assert!(!text.contains("unknown arguments"), "{text}");
-    // g reads one word more than it removes.
+    // g reads one word more than it removes, so it has no words of its own.
     assert!(last_call_is_unknown(&code, &callee(6)));
 }
 
@@ -1042,6 +1073,39 @@ fn a_word_still_pushed_makes_the_list_unknown() {
 }
 
 #[test]
+fn a_word_built_without_a_push_makes_the_list_unknown() {
+    // sub sp,2; mov bx,sp; mov word ss:[bx],5; push ax; call f; mov sp,bp
+    let code = framed(&[
+        &[0x83, 0xec, 2, 0x8b, 0xdc, 0x36, 0xc7, 0x07, 5, 0],
+        PUSH_AX,
+        CALL,
+        RESTORE,
+    ]);
+    assert!(last_call_is_unknown(&code, READS_ONE));
+    // Gone again before the call.
+    let code = framed(&[
+        &[0x83, 0xec, 2, 0x8b, 0xdc, 0x36, 0xc7, 0x07, 5, 0],
+        &[0x83, 0xc4, 2],
+        PUSH_AX,
+        CALL,
+        RESTORE,
+    ]);
+    assert!(!last_call_is_unknown(&code, READS_ONE));
+}
+
+#[test]
+fn the_callers_cleanup_is_matched_across_blocks() {
+    // call bx; add sp,2 with its push in the block before.
+    const CALL_BX: &[u8] = &[0xff, 0xd3];
+    const JMP: &[u8] = &[0xeb, 0];
+    let code = framed(&[PUSH_11, JMP, CALL_BX, REMOVE_1]);
+    assert!(!last_call_is_unknown(&code, RET));
+    // A word that is no saved register lies under the one removed.
+    let code = framed(&[PUSH_AX, JMP, PUSH_11, CALL_BX, REMOVE_1, RESTORE]);
+    assert!(last_call_is_unknown(&code, RET));
+}
+
+#[test]
 fn a_local_is_no_argument() {
     // sub sp,2; mov word [bp-2],5; push ax; call f; add sp,4
     const STORE_LOCAL: &[u8] = &[0xc7, 0x46, 0xfe, 5, 0];
@@ -1091,6 +1155,28 @@ fn a_store_only_one_call_shows_stays() {
     assert_eq!(call_lines(&text).len(), 2, "{text}");
     assert_eq!(text.matches("unknown arguments").count(), 1, "{text}");
     assert_eq!(printed_stores(&text), 1, "{text}");
+}
+
+#[test]
+fn a_word_a_later_call_may_still_see_stays_stored() {
+    // push si; call f, which reads it and leaves it; call bx; mov sp,bp
+    const PUSH_SI: &[u8] = &[0x56];
+    const CALL_BX: &[u8] = &[0xff, 0xd3];
+    let code = framed(&[PUSH_SI, CALL, CALL_BX, RESTORE]);
+    let text = printed(&code, READS_ONE);
+    assert!(text.contains("(si)"), "{text}");
+    assert!(text.contains("= si;"), "{text}");
+    // add sp,2 after f: the word is gone when g, which reads two, is called.
+    let code = framed(&[PUSH_SI, CALL, REMOVE_1, CALL_SECOND, RESTORE]);
+    let text = printed(&code, ONE_AND_TWO);
+    assert!(text.contains("unknown arguments"), "{text}");
+    assert!(text.contains("(si)"), "{text}");
+    assert!(!text.contains("= si;"), "{text}");
+    // The same with the removal put off: sp is above the word at g.
+    let code = framed(&[PUSH_SI, CALL, &[0x90], REMOVE_1, CALL_SECOND, RESTORE]);
+    let text = printed(&code, ONE_AND_TWO);
+    assert!(text.contains("unknown arguments"), "{text}");
+    assert!(!text.contains("= si;"), "{text}");
 }
 
 #[test]
@@ -1402,5 +1488,165 @@ fn what_a_bounded_statement_reads_has_a_name() {
     ] {
         let text = printed(code, RET);
         assert!(!text.contains("__invalid"), "{text}");
+    }
+}
+
+#[test]
+fn the_inputs_of_an_interrupt_that_ends_its_path_are_shown() {
+    // mov al,[bp+4]; mov ah,0x4c; int 21h
+    let text = printed(
+        &[0x55, 0x8b, 0xec, 0x8a, 0x46, 4, 0xb4, 0x4c, 0xcd, 0x21],
+        RET,
+    );
+    assert!(text.contains("ah=0x4c, al="), "{text}");
+}
+
+#[test]
+fn an_instruction_that_is_not_lifted_leaves_nothing_known() {
+    // pushf; std; mov cx,1; rep movsb; popf; mov cx,1; rep movsb; ret
+    let text = printed(
+        &[
+            0x9c, 0xfd, 0xb9, 1, 0, 0xf3, 0xa4, 0x9d, 0xb9, 1, 0, 0xf3, 0xa4, 0xc3,
+        ],
+        RET,
+    );
+    assert_eq!(text.matches("df=1").count(), 1, "{text}");
+}
+
+#[test]
+fn what_an_unlifted_instruction_may_have_loaded_is_not_shown() {
+    // mov dx,1; popa; int 2fh; ret
+    let text = printed(&[0xba, 1, 0, 0x61, 0xcd, 0x2f, 0xc3], RET);
+    assert!(!text.contains("dx="), "{text}");
+}
+
+/// The lines of `text` that have `what`.
+fn lines_with(text: &str, what: &str) -> String {
+    text.lines().filter(|line| line.contains(what)).collect()
+}
+
+#[test]
+fn an_interrupt_10h_shows_bp_only_where_a_service_takes_it() {
+    for (code, shown) in [
+        // push bp; mov bp,sp; mov ah,0x0e; int 10h; pop bp; ret
+        (
+            &[0x55, 0x8b, 0xec, 0xb4, 0x0e, 0xcd, 0x10, 0x5d, 0xc3][..],
+            false,
+        ),
+        // push bp; mov bp,sp; int 10h; pop bp; ret
+        (&[0x55, 0x8b, 0xec, 0xcd, 0x10, 0x5d, 0xc3], false),
+        // mov bp,0x100; mov ah,0x0e; int 10h; ret
+        (&[0xbd, 0, 1, 0xb4, 0x0e, 0xcd, 0x10, 0xc3], false),
+        // mov bp,0x100; mov ah,0x13; int 10h; ret
+        (&[0xbd, 0, 1, 0xb4, 0x13, 0xcd, 0x10, 0xc3], true),
+        // mov bp,0x100; int 10h; ret
+        (&[0xbd, 0, 1, 0xcd, 0x10, 0xc3], true),
+        // mov ax,sp; mov bp,ax; int 10h; ret
+        (&[0x8b, 0xc4, 0x8b, 0xe8, 0xcd, 0x10, 0xc3], false),
+        // mov si,sp; add si,2; mov bp,si; int 10h; ret
+        (
+            &[0x8b, 0xf4, 0x83, 0xc6, 2, 0x8b, 0xee, 0xcd, 0x10, 0xc3],
+            false,
+        ),
+    ] {
+        let text = printed(code, RET);
+        let line = lines_with(&text, "interrupt 10h");
+        assert!(!line.is_empty(), "{text}");
+        assert_eq!(line.contains("bp="), shown, "{text}");
+    }
+}
+
+#[test]
+fn a_register_popped_back_is_not_set_for_an_interrupt() {
+    // push dx; mov dx,0x3c8; mov al,1; out dx,al; pop dx; int 2fh; ret
+    let text = printed(
+        &[0x52, 0xba, 0xc8, 3, 0xb0, 1, 0xee, 0x5a, 0xcd, 0x2f, 0xc3],
+        RET,
+    );
+    assert!(
+        !lines_with(&text, "interrupt 2fh").contains("dx="),
+        "{text}"
+    );
+    // mov dx,1; push dx; pop dx; int 2fh; ret
+    let text = printed(&[0xba, 1, 0, 0x52, 0x5a, 0xcd, 0x2f, 0xc3], RET);
+    assert!(lines_with(&text, "interrupt 2fh").contains("dx="), "{text}");
+}
+
+#[test]
+fn any_register_popped_back_into_itself_is_a_save_under_the_arguments() {
+    const CALL_BX: &[u8] = &[0xff, 0xd3];
+    // push es or push cx; mov ax,0x11; push ax; call bx; add sp,2; pop
+    for (push, pop, known) in [
+        (0x06, 0x07, true),
+        (0x51, 0x59, true),
+        // What was in cx goes to dx.
+        (0x51, 0x5a, false),
+    ] {
+        let code = framed(&[&[push], PUSH_11, CALL_BX, REMOVE_1, &[pop]]);
+        assert_eq!(!last_call_is_unknown(&code, RET), known, "{push:x} {pop:x}");
+    }
+}
+
+#[test]
+fn different_unknown_registers_merged_into_one_stay_apart() {
+    // call bx; mov cx,bx; jc +2; mov cx,ax; mov [si],cx; ret
+    let text = printed(
+        &[
+            0xff, 0xd3, 0x89, 0xd9, 0x72, 2, 0x89, 0xc1, 0x89, 0x0c, 0xc3,
+        ],
+        RET,
+    );
+    assert!(!text.contains("unknown_cx"), "{text}");
+}
+
+/// The walk takes every 16-bit offset, also where an access or a push wraps.
+#[test]
+fn the_walk_takes_every_offset() {
+    const AT: u16 = 0x1234;
+    // push bp; mov bp,sp; mov ax,[bp+AT]; mov [bp+AT],ax; mov al,[bp+AT];
+    // sub sp,AT; push ax; push dx; pop bx; pop ax; mov ax,[bp+AT]; ret
+    let code = [
+        0x55, 0x8b, 0xec, 0x8b, 0x86, 0x34, 0x12, 0x89, 0x86, 0x34, 0x12, 0x8a, 0x86, 0x34, 0x12,
+        0x81, 0xec, 0x34, 0x12, 0x50, 0x52, 0x5b, 0x58, 0x8b, 0x86, 0x34, 0x12, 0xc3,
+    ];
+    let lifted = lifted(&code, RET);
+    for offset in 0..=u16::MAX {
+        let mut ir = lifted.clone();
+        for effect in ir
+            .blocks
+            .iter_mut()
+            .flat_map(|block| &mut block.instructions)
+            .flat_map(|instruction| &mut instruction.effects)
+        {
+            let Effect::Write {
+                destination, value, ..
+            } = effect
+            else {
+                continue;
+            };
+            if let Location::Memory { address, .. } = destination
+                && address.displacement == i64::from(AT)
+            {
+                address.displacement = i64::from(offset);
+            }
+            match value {
+                Value::Read { location } => {
+                    if let Location::Memory { address, .. } = location.as_mut()
+                        && address.displacement == i64::from(AT)
+                    {
+                        address.displacement = i64::from(offset);
+                    }
+                }
+                Value::Binary { right, .. } => {
+                    if let Value::Constant { value, .. } = right.as_mut()
+                        && *value == u64::from(AT)
+                    {
+                        *value = u64::from(offset);
+                    }
+                }
+                _ => {}
+            }
+        }
+        walk(&ir);
     }
 }

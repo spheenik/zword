@@ -64,9 +64,15 @@ pub(crate) struct StackEvidence {
     pub unread_dx: Option<u64>,
     /// It has a software interrupt, or calls a callee that has one.
     pub interrupts: bool,
-    /// The pushes that put an argument word on the stack for a call whose
-    /// words are counted.
-    pub passed: BTreeSet<u64>,
+    /// The pushes whose word is read: those that put an argument word on the
+    /// stack for a call whose words are counted, and those whose word is
+    /// loaded other than by a `pop` into the register pushed.
+    pub read_pushes: BTreeSet<u64>,
+    /// The pushes of a register whose word is proven loaded into another.
+    pub moved_pushes: BTreeSet<u64>,
+    /// The `pop`s of a word that is not known: from no slot that is, and not
+    /// one pushed where `sp` is.
+    pub unknown_pops: BTreeSet<u64>,
     /// Two paths join with `sp` at different exact offsets.
     pub conflict: bool,
     /// The registers of [`X86_16_CHANGEABLE`] that some return with `sp`
@@ -85,6 +91,12 @@ pub(crate) struct StackEvidence {
     /// Each push by its instruction: whether every way a word it pushed
     /// left the stack was a `pop` into the register it was read from.
     popped_back: BTreeMap<u64, bool>,
+    /// Pushes of a register the convention does not preserve, where nothing
+    /// in the function reads what was popped back.
+    unread: BTreeSet<u64>,
+    /// By an instruction that pops words back into the registers they were
+    /// pushed from: each register, with a push that saved it.
+    pub(crate) restored: BTreeMap<u64, Vec<(&'static str, u64)>>,
 }
 
 /// The words on the stack that pushes put there, at one point.
@@ -92,6 +104,7 @@ pub(crate) struct StackEvidence {
 struct Pushes {
     sp: Held,
     words: BTreeMap<WordAt, Pushed>,
+    built: BTreeSet<i16>,
 }
 
 /// Where a pushed word lies: whether `sp` was relative when it was pushed,
@@ -119,8 +132,28 @@ impl Pushed {
     }
 }
 
-/// The registers a function saves by pushing them.
+/// The registers the convention preserves, which a function saves by pushing
+/// them.
 const SAVED: [usize; 4] = [BP, SI, DI, DS];
+
+/// Whether `root` is one of them.
+/// Whether what a `pop` wrote to its register is read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PoppedRead {
+    /// Something in the function reads it.
+    Read,
+    /// Nothing does before the function is left with it.
+    Left,
+    /// It is written again before anything may read it.
+    Never,
+}
+
+pub(crate) fn saved_register(root: &str) -> bool {
+    ROOTS
+        .iter()
+        .position(|&name| name == root)
+        .is_some_and(|register| SAVED.contains(&register))
+}
 
 const ROOTS: [&str; 12] = [
     "x86_16_ax",
@@ -165,6 +198,7 @@ impl StackEvidence {
         let Some(Pushes {
             sp: Held::Stack { at: sp, relative },
             words,
+            built,
         }) = self.pushed_at.get(&call)
         else {
             return false;
@@ -177,14 +211,40 @@ impl StackEvidence {
                 // Past a call that is not modelled, what lies below is not
                 // known.
                 || !relative
+                    && built.range(end..).next().is_none()
                     && words.range((false, end)..(true, i16::MIN)).all(|(_, word)| {
-                        word.register
-                            .is_some_and(|register| SAVED.contains(&register))
+                        word.register.is_some()
                             && word
                                 .by
                                 .iter()
-                                .all(|push| self.popped_back.get(push) == Some(&true))
+                                .all(|&push| self.comes_back(push) && !self.unread.contains(&push))
                     }))
+    }
+
+    /// Whether every way a word pushed at `push` left the stack was a `pop`
+    /// into the register it was read from, and one did.
+    pub(crate) fn comes_back(&self, push: u64) -> bool {
+        self.popped_back.get(&push) == Some(&true)
+    }
+
+    /// A register the convention does not preserve, popped back into itself,
+    /// was saved only where something reads it: else the `pop` removes a word
+    /// of a call. `read` tells that of the `pop` at an address.
+    pub(crate) fn judge_saves(&mut self, read: impl Fn(u64) -> PoppedRead) {
+        for (&pop, registers) in &self.restored {
+            for &(root, push) in registers {
+                if saved_register(root) {
+                    continue;
+                }
+                let read = read(pop);
+                if read != PoppedRead::Read {
+                    self.unread.insert(push);
+                }
+                if read == PoppedRead::Never {
+                    self.popped_back.insert(push, false);
+                }
+            }
+        }
     }
 
     /// The pushes that put the `count` words from `arguments_at` above the
@@ -199,6 +259,7 @@ impl StackEvidence {
             Some(Pushes {
                 sp: Held::Stack { at, relative },
                 words,
+                ..
             }) => Some((at.wrapping_add(arguments_at), *relative, words)),
             _ => None,
         };
@@ -437,6 +498,11 @@ struct State {
     /// The words that pushes put on the stack and nothing wrote since, by
     /// their offset from the entry `sp`.
     words: BTreeMap<WordAt, Pushed>,
+    /// The slots below the frame stored through a register other than `sp`
+    /// and `bp`: an argument may be built there without a push.
+    built: BTreeSet<i16>,
+    /// The last change of `sp` was a push, wherever `sp` is.
+    on_push: bool,
 }
 
 impl State {
@@ -464,22 +530,41 @@ impl State {
             exposed: None,
             pushed: BTreeSet::new(),
             words: BTreeMap::new(),
+            built: BTreeSet::new(),
+            on_push: false,
         }
     }
 
     /// `sp` rises to `below`, counting as `relative` says: the pushed words
     /// under it leave the stack, those in `popped` into the register given
-    /// there.
-    fn leave(&mut self, relative: bool, below: i16, popped: &[(i16, usize)], found: &mut Findings) {
+    /// there. `popped` also has the address of the instruction that does
+    /// so, where one does.
+    fn leave(
+        &mut self,
+        relative: bool,
+        below: i16,
+        popped: Option<(u64, &[(i16, usize)])>,
+        found: &mut Findings,
+    ) {
+        if !relative {
+            self.built.retain(|&at| at >= below);
+        }
         self.words.retain(|&(counted, at), word| {
             if counted != relative || at >= below {
                 return true;
             }
             let back = word
                 .register
-                .is_some_and(|register| popped.contains(&(at, register)));
+                .zip(popped)
+                .filter(|&(register, (_, popped))| popped.contains(&(at, register)));
             for &push in &word.by {
-                *found.popped_back.entry(push).or_insert(true) &= back;
+                *found.popped_back.entry(push).or_insert(true) &= back.is_some();
+                if let Some((register, (address, _))) = back {
+                    let restored = found.restored.entry(address).or_default();
+                    if !restored.contains(&(ROOTS[register], push)) {
+                        restored.push((ROOTS[register], push));
+                    }
+                }
             }
             false
         });
@@ -619,6 +704,7 @@ impl State {
             Pushes {
                 sp: self.registers[SP],
                 words: self.words.clone(),
+                built: self.built.clone(),
             },
         );
         if callee.uses_frame {
@@ -690,7 +776,7 @@ impl State {
         // What the callee removes, and what lies below, is gone. Where a
         // call is not modelled, what it removes is not known.
         if let Some(floor) = exact(before).max(exact(after)) {
-            self.leave(false, floor, &[], found);
+            self.leave(false, floor, None, found);
         }
         match (modelled, after) {
             (
@@ -698,11 +784,12 @@ impl State {
                 Held::Stack {
                     at, relative: true, ..
                 },
-            ) if before != Held::Lost => self.leave(true, at, &[], found),
+            ) if before != Held::Lost => self.leave(true, at, None, found),
             _ => self.drop_relative(),
         }
         self.registers[SP] = after;
         self.pushed.clear();
+        self.on_push = false;
     }
 
     /// What `callee` accesses from `first` up, the first word above its
@@ -765,12 +852,10 @@ impl State {
 
     /// A write of `held`, `bits` wide, to `place`.
     fn store(&mut self, place: Place, bits: u16, held: Held) {
-        let width = i32::from(bits.div_ceil(8));
-        let overlaps = |at: i16, start: i16| {
-            i32::from(at) < i32::from(start) + width && i32::from(start) < i32::from(at) + 2
-        };
+        let overlaps = |at, start| word_overlaps(at, start, bits.div_ceil(8));
         if let Place::Slot(start) | Place::Alias(start) = place {
             self.words.retain(|&(_, at), _| !overlaps(at, start));
+            self.built.retain(|&at| !overlaps(at, start));
         }
         match place {
             Place::Slot(start) => {
@@ -850,8 +935,16 @@ impl State {
             self.expose(at);
         }
         self.pushed.extend(&other.pushed);
+        self.built.extend(&other.built);
+        self.on_push &= other.on_push;
         *self != before
     }
+}
+
+/// Whether the word at `at` shares a byte with the `bytes` from `start`, both
+/// offsets from the entry `sp`.
+fn word_overlaps(at: i16, start: i16, bytes: u16) -> bool {
+    i32::from(at) < i32::from(start) + i32::from(bytes) && i32::from(start) < i32::from(at) + 2
 }
 
 /// What one walk over the instructions records.
@@ -882,6 +975,12 @@ struct Findings {
     opaque_with_frame: Vec<u64>,
     pushed_at: BTreeMap<u64, Pushes>,
     popped_back: BTreeMap<u64, bool>,
+    /// The pushes whose word is loaded other than by such a `pop`.
+    loaded_back: BTreeSet<u64>,
+    /// Those of them whose word goes to a register it was not read from.
+    loaded_elsewhere: BTreeSet<u64>,
+    unknown_pops: BTreeSet<u64>,
+    restored: BTreeMap<u64, Vec<(&'static str, u64)>>,
 }
 
 impl Findings {
@@ -902,6 +1001,8 @@ struct Operands<'a> {
     found: &'a mut Findings,
     /// The stack slot the last word loaded came from.
     loaded: Option<i16>,
+    /// Every load from the stack: the slot and how many bytes of it.
+    loads: Vec<(i16, u16)>,
 }
 
 impl Operands<'_> {
@@ -1045,6 +1146,7 @@ impl Operands<'_> {
         match self.access(address, bits) {
             Place::Slot(at) => {
                 self.loaded = (bits == 16).then_some(at);
+                self.loads.push((at, bits.div_ceil(8)));
                 match self.before.slots.get(&at) {
                     Some(&held) if bits == 16 => held,
                     Some(&held) if held.is_stack_address() => Held::Derived,
@@ -1214,7 +1316,7 @@ fn assign(
     operands: &mut Operands<'_>,
     after: &mut State,
     writes: &mut Vec<(usize, Held)>,
-    stores: &mut Vec<(Place, u16, Held, bool)>,
+    stores: &mut Vec<(Place, u16, Held, bool, bool)>,
 ) {
     match destination {
         Location::Register { slice } => match root(slice) {
@@ -1235,7 +1337,10 @@ fn assign(
             }
             // A constant address is none that was handed on.
             let pointed = address.base.is_some() || address.index.is_some();
-            stores.push((place, *bits, held, pointed));
+            let through = address.base.as_ref().is_some_and(|base| {
+                base.root != crate::ir::X86_16_STACK_POINTER && base.root != "x86_16_bp"
+            });
+            stores.push((place, *bits, held, pointed, through));
             // A word pushed is handed on only by the call that finds it
             // there, which it does where its place is known.
             let pushed = address
@@ -1299,6 +1404,7 @@ fn step(
         before: state,
         found,
         loaded: None,
+        loads: Vec::new(),
     };
     // The words read from the stack into a register, and the register
     // whose value is pushed, where one is.
@@ -1307,7 +1413,7 @@ fn step(
     let mut writes: Vec<(usize, Held)> = Vec::new();
     let mut opaque = false;
     // The stack writes: where, how wide and what.
-    let mut stores: Vec<(Place, u16, Held, bool)> = Vec::new();
+    let mut stores: Vec<(Place, u16, Held, bool, bool)> = Vec::new();
     for effect in effects {
         match effect {
             // The stack pointer after a modelled call is the call's to say.
@@ -1335,6 +1441,23 @@ fn step(
                 } else {
                     operands.value(value)
                 };
+                let pushed_here = operands.before.on_push
+                    || matches!(
+                        operands.before.registers[SP],
+                        Held::Stack { at, relative }
+                            if operands.before.words.get(&(relative, at))
+                                .is_some_and(|word| word.sure)
+                    );
+                if operands.loaded.is_none()
+                    && !pushed_here
+                    && matches!(value, Value::Read { location }
+                    if matches!(location.as_ref(), Location::Memory { address, .. }
+                        if address.base.as_ref().is_some_and(|base| {
+                            base.root == crate::ir::X86_16_STACK_POINTER
+                        })))
+                {
+                    operands.found.unknown_pops.insert(address);
+                }
                 let register = |location: &Location| match location {
                     Location::Register { slice } if slice.bits == 16 => root(slice),
                     _ => None,
@@ -1587,11 +1710,18 @@ fn step(
             _ => opaque = true,
         }
     }
-    for &(place, bits, held, pointed) in &stores {
+    let loads = operands.loads;
+    for &(place, bits, held, pointed, through) in &stores {
         if pointed && !matches!(place, Place::Slot(_)) {
             after.forget_exposed();
         }
         after.store(place, bits, held);
+        if through
+            && let Place::Slot(at) = place
+            && at < state.frame()
+        {
+            after.built.insert(at);
+        }
     }
     for &(index, held) in &writes {
         // Whatever `sp` was set to, words pushed from here on count.
@@ -1617,9 +1747,42 @@ fn step(
     }
     // A push stores a word where it leaves `sp`.
     let (from, to) = (state.registers[SP], after.registers[SP]);
+    // A pushed word is read wherever it is loaded, except by the `pop` that
+    // gives it back to the register it was pushed from.
+    let below = match to {
+        Held::Stack {
+            at,
+            relative: false,
+        } if from != to => Some(at),
+        _ => None,
+    };
+    for (at, bytes) in loads {
+        for (&(_, word_at), word) in state
+            .words
+            .iter()
+            .filter(|&(&(relative, word_at), _)| !relative && word_overlaps(word_at, at, bytes))
+        {
+            let restored = below.is_some_and(|below| word_at < below)
+                && word
+                    .register
+                    .is_some_and(|register| popped.contains(&(word_at, register)));
+            if !restored {
+                found.loaded_back.extend(&word.by);
+            }
+            if word.sure
+                && word.register.is_some_and(|register| {
+                    popped
+                        .iter()
+                        .any(|&(slot, into)| slot == word_at && into != register)
+                })
+            {
+                found.loaded_elsewhere.extend(&word.by);
+            }
+        }
+    }
     match to {
         Held::Stack { at, relative } if from != to => {
-            after.leave(relative, at, &popped, found);
+            after.leave(relative, at, Some((address, &popped)), found);
             if !relative {
                 after.drop_relative();
             }
@@ -1652,7 +1815,7 @@ fn step(
         };
         if left {
             // What lies at a relative offset has no place among `stores`.
-            let writes = stores.iter().any(|&(.., pointed)| pointed);
+            let writes = stores.iter().any(|&(.., pointed, _)| pointed);
             if from.wrapping_sub(to) == 2 && writes {
                 pushed(to);
             }
@@ -1666,6 +1829,28 @@ fn step(
                 }
             }
         }
+    }
+    if effects
+        .iter()
+        .flat_map(super::x86_16_interrupts::register_writes)
+        .any(|(slice, _)| slice.root == crate::ir::X86_16_STACK_POINTER)
+    {
+        after.on_push = matches!(
+            effects,
+            [
+                Effect::Write {
+                    destination: Location::Memory { .. },
+                    ..
+                },
+                Effect::Write {
+                    value: Value::Binary {
+                        op: BinaryOp::Subtract,
+                        ..
+                    },
+                    ..
+                }
+            ]
+        );
     }
     if moves_frame {
         found.uses_frame = used_frame;
@@ -1683,6 +1868,7 @@ fn step(
         after.dx.clear();
         after.registers[SP] = Held::PAST;
         after.drop_relative();
+        after.on_push = false;
     }
     *state = after;
 }
@@ -1825,8 +2011,12 @@ pub(crate) fn evidence(
         uses_frame: found.uses_frame,
         opaque_with_frame: found.opaque_with_frame,
         pushed_at: found.pushed_at,
-        passed: BTreeSet::new(),
+        read_pushes: found.loaded_back,
+        moved_pushes: found.loaded_elsewhere,
+        unknown_pops: found.unknown_pops,
         popped_back: found.popped_back,
+        unread: BTreeSet::new(),
+        restored: found.restored,
     }
 }
 
@@ -1920,6 +2110,7 @@ mod tests {
             before: &state,
             found: &mut found,
             loaded: None,
+            loads: Vec::new(),
         };
         for held in [
             Held::Derived,

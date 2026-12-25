@@ -2,7 +2,7 @@
 //! stack frames and judged by the stack walk (`x86_16_stack`). The lift of a
 //! function and the summary of a callee are both this.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use iced_x86::{
     Code, FlowControl, Instruction, InstructionInfoFactory, Mnemonic, OpAccess, OpKind, Register,
@@ -10,7 +10,7 @@ use iced_x86::{
 
 use super::x86_16_interrupts;
 use super::x86_16_ir::{self, OwnReturns};
-use super::x86_16_stack::{self, StackEvidence};
+use super::x86_16_stack::{self, PoppedRead, StackEvidence};
 use super::{
     BinaryOp, CallConvention, ControlTarget, Effect, I386Basis, InstructionIr, IrBlock, LiftStatus,
     Location, RegisterSlice, Value, X86_16_STACK_POINTER, X86_16Call, X86_16Callee,
@@ -18,7 +18,9 @@ use super::{
     x86_16_arguments_at,
 };
 use crate::analysis::{Block, FunctionGraph, InstructionRecord};
-use crate::x86_16_calls::{CalleeStack, CalleeSummary, decode, next_address};
+use crate::x86_16_calls::{
+    CalleeStack, CalleeSummary, clears, decode, next_address, register_bits,
+};
 
 /// Whether `graph` is 16-bit x86 code.
 pub(super) fn applies(graph: &FunctionGraph) -> bool {
@@ -126,11 +128,11 @@ pub(super) fn judge(graph: &FunctionGraph, facts: &HashMap<u64, CalleeSummary>) 
             if let Some(known) = known_callee(record, &target, facts) {
                 opaque_calls.insert(record.address, known);
             }
-            match decide(graph, block, index, &lifted[..index], &target, facts) {
-                Ok(call) => {
+            match decide(graph, &blocks, block_index, index, &target, facts) {
+                Ok((call, saves)) => {
                     modelled[block_index].instructions[index].effects =
                         modelled_effects(target, call);
-                    decided.push((block_index, index));
+                    decided.push((block_index, index, saves));
                 }
                 Err(why) => {
                     for blocks in [&mut blocks, &mut modelled] {
@@ -141,12 +143,32 @@ pub(super) fn judge(graph: &FunctionGraph, facts: &HashMap<u64, CalleeSummary>) 
         }
     }
     for blocks in [&mut blocks, &mut modelled] {
-        x86_16_interrupts::mark_inputs(blocks, graph.entry);
+        x86_16_interrupts::mark_inputs(blocks, graph.entry, &BTreeMap::new());
     }
     let walk = |blocks: &[IrBlock]| {
-        x86_16_stack::evidence(blocks, graph.entry, &|at| returns.is_far(at), &opaque_calls)
+        let mut evidence =
+            x86_16_stack::evidence(blocks, graph.entry, &|at| returns.is_far(at), &opaque_calls);
+        evidence.judge_saves(|pop| popped_read(graph, pop));
+        evidence
     };
-    let mut evidence = walk(&modelled);
+    // A call may rest on a register that the convention does not preserve
+    // being saved under its words, which the walk has to show.
+    let mut evidence = loop {
+        let evidence = walk(&modelled);
+        let calls = decided.len();
+        decided.retain(|(block_index, index, saves)| {
+            let saved = saves.iter().all(|&push| evidence.comes_back(push));
+            if !saved {
+                let lifted = &mut blocks[*block_index].instructions[*index];
+                opaque_call(lifted, NOT_WHAT_WAS_PUSHED);
+                modelled[*block_index].instructions[*index] = lifted.clone();
+            }
+            saved
+        });
+        if decided.len() == calls {
+            break evidence;
+        }
+    };
     let mut failure = None;
     if !decided.is_empty() && (evidence.conflict || !evidence.computed.is_empty()) {
         let plain = walk(&blocks);
@@ -175,7 +197,7 @@ pub(super) fn judge(graph: &FunctionGraph, facts: &HashMap<u64, CalleeSummary>) 
         }
     }
     if failure.is_none() {
-        for &(block_index, index) in &decided {
+        for &(block_index, index, _) in &decided {
             keep_pushed_words(
                 &mut modelled[block_index].instructions[index],
                 &mut evidence,
@@ -184,11 +206,15 @@ pub(super) fn judge(graph: &FunctionGraph, facts: &HashMap<u64, CalleeSummary>) 
     }
     match failure {
         Some(why) => {
-            for (block_index, index) in decided {
+            for (block_index, index, _) in decided {
                 opaque_call(&mut blocks[block_index].instructions[index], why);
             }
         }
         None => blocks = modelled,
+    }
+    // The walk says which registers a `pop` gave back.
+    if !evidence.restored.is_empty() {
+        x86_16_interrupts::mark_inputs(&mut blocks, graph.entry, &evidence.restored);
     }
     Judged {
         blocks,
@@ -196,6 +222,67 @@ pub(super) fn judge(graph: &FunctionGraph, facts: &HashMap<u64, CalleeSummary>) 
         evidence,
         opaque_calls,
     }
+}
+
+/// Whether what the `pop` at `pop` wrote to its register is read before that
+/// is written again. A call reads nothing here but its operands.
+fn popped_read(graph: &FunctionGraph, pop: u64) -> PoppedRead {
+    let popped = graph.blocks.iter().enumerate().find_map(|(block, found)| {
+        let mut records = found.instructions.iter();
+        let index = records.position(|record| record.address == pop)?;
+        let register = decode(&found.instructions[index])?.op0_register();
+        Some((block, index + 1, register_bits(register)))
+    });
+    let Some(popped) = popped.filter(|&(_, _, bytes)| bytes != 0) else {
+        return PoppedRead::Read;
+    };
+    let mut factory = InstructionInfoFactory::new();
+    // Each path on: the block, where in it to go on, and the bytes of the
+    // register that still hold what was popped.
+    let mut paths = vec![popped];
+    let mut seen = HashSet::new();
+    let mut read = PoppedRead::Never;
+    'path: while let Some((block, index, mut bytes)) = paths.pop() {
+        for record in &graph.blocks[block].instructions[index..] {
+            let Some(instruction) = decode(record) else {
+                read = PoppedRead::Left;
+                continue 'path;
+            };
+            let mut written = 0;
+            let clears = clears(&instruction);
+            for used in factory.info(&instruction).used_registers() {
+                let used_bytes = register_bits(used.register()) & bytes;
+                match used.access() {
+                    OpAccess::Write => written |= used_bytes,
+                    OpAccess::CondWrite => {}
+                    _ if clears => written |= used_bytes,
+                    _ if used_bytes != 0 => return PoppedRead::Read,
+                    _ => {}
+                }
+            }
+            bytes &= !written;
+            if bytes == 0
+                || matches!(
+                    instruction.flow_control(),
+                    FlowControl::Call | FlowControl::IndirectCall
+                )
+            {
+                continue 'path;
+            }
+        }
+        let successors = &graph.blocks[block].successors;
+        if successors.is_empty() {
+            read = PoppedRead::Left;
+        }
+        for next in successors {
+            match graph.blocks.iter().position(|other| other.start == *next) {
+                Some(next) if seen.insert((next, bytes)) => paths.push((next, 0, bytes)),
+                Some(_) => {}
+                None => read = PoppedRead::Left,
+            }
+        }
+    }
+    read
 }
 
 /// Keep the argument words of the modelled call `lifted` only where the walk
@@ -216,7 +303,7 @@ fn keep_pushed_words(lifted: &mut InstructionIr, evidence: &mut StackEvidence) {
             let alone = words.source == X86_16WordsSource::CalleeList;
             if evidence.pushed_arguments(address, at, words.count, alone) {
                 let pushes: Vec<u64> = evidence.pushes_of(address, at, words.count).collect();
-                evidence.passed.extend(pushes);
+                evidence.read_pushes.extend(pushes);
             } else {
                 site.words = None;
                 call.site = Some(site);
@@ -330,12 +417,14 @@ fn call_bytes(code: Code) -> Option<u8> {
 /// `before` is what the block does ahead of it.
 fn decide(
     graph: &FunctionGraph,
-    block: &Block,
+    lifted: &[IrBlock],
+    block_index: usize,
     index: usize,
-    before: &[InstructionIr],
     target: &ControlTarget,
     facts: &HashMap<u64, CalleeSummary>,
-) -> Result<X86_16Call, String> {
+) -> Result<(X86_16Call, Vec<u64>), String> {
+    let block = &graph.blocks[block_index];
+    let before = &lifted[block_index].instructions[..index];
     let Some(call_bytes) =
         decode(&block.instructions[index]).and_then(|call| call_bytes(call.code()))
     else {
@@ -393,7 +482,8 @@ fn decide(
             if return_bytes != call_bytes && !(pushed_cs && return_bytes == 4) {
                 return Err(mismatch(address));
             }
-            return Ok(fixed(return_bytes, pops, basis(proven), None, false));
+            let call = fixed(return_bytes, pops, basis(proven), None, false);
+            return Ok((call, Vec::new()));
         }
         Some((address, &CalleeStack::StackProbe { far, proven })) => {
             let return_bytes = if far { 4 } else { 2 };
@@ -401,7 +491,8 @@ fn decide(
                 return Err(mismatch(address));
             }
             let allocates = constant_ax(before);
-            return Ok(fixed(return_bytes, 0, basis(proven), allocates, true));
+            let call = fixed(return_bytes, 0, basis(proven), allocates, true);
+            return Ok((call, Vec::new()));
         }
         Some((address, CalleeStack::Contradicts(how))) => {
             return Err(format!(
@@ -422,17 +513,27 @@ fn decide(
     };
     match cleanup {
         _ if pushed_cs => Err(format!("{unknown}, and `cs` is pushed for a near call")),
-        Some(cleanup) if cleanup.matches(&pushed_words(before), imported) => {
-            Ok(fixed(call_bytes, 0, I386Basis::CallerCleanup, None, false))
+        Some(cleanup) => {
+            let saves = cleanup
+                .words(imported)
+                .and_then(|words| takes(graph, lifted, block_index, index, words));
+            match saves {
+                Some(saves) => {
+                    let call = fixed(call_bytes, 0, I386Basis::CallerCleanup, None, false);
+                    Ok((call, saves))
+                }
+                None => Err(format!("{unknown}, and {NOT_WHAT_WAS_PUSHED}")),
+            }
         }
-        Some(_) => Err(format!(
-            "{unknown}, and what the caller removes after the call is not what its block pushed for it"
-        )),
         None => Err(format!(
             "{unknown}, and the caller removes nothing right after the call"
         )),
     }
 }
+
+/// Why a call stays opaque whose caller's cleanup does not match its pushes.
+const NOT_WHAT_WAS_PUSHED: &str =
+    "what the caller removes after the call is not what was pushed for it";
 
 /// What the caller removes from the stack right after a call.
 struct Cleanup {
@@ -443,13 +544,14 @@ struct Cleanup {
 }
 
 impl Cleanup {
-    /// Whether this removes the words `pushed` for the call and no others:
-    /// what it leaves of them are saved registers. A `pop` shows that only
-    /// where its value goes unread, and never for an `imported` callee,
-    /// which may remove its arguments itself.
-    fn matches(&self, pushed: &[Option<String>], imported: bool) -> bool {
-        let words = usize::from(self.bytes / 2);
-        self.popped.is_none_or(|dead| dead && !imported) && takes(pushed, words)
+    /// How many words this removes, where it can be taken to remove those
+    /// pushed for the call. A `pop` shows that only where its value goes
+    /// unread, and never for an `imported` callee, which may remove its
+    /// arguments itself.
+    fn words(&self, imported: bool) -> Option<usize> {
+        self.popped
+            .is_none_or(|dead| dead && !imported)
+            .then(|| usize::from(self.bytes / 2))
     }
 }
 
@@ -541,39 +643,9 @@ fn is_register(slice: &RegisterSlice, root: &str) -> bool {
 }
 
 fn writes_register(effect: &Effect, root: &str) -> bool {
-    match effect {
-        Effect::Write {
-            destination: Location::Register { slice },
-            ..
-        }
-        | Effect::X86RotateCarry {
-            destination: Location::Register { slice },
-            ..
-        }
-        | Effect::X86BitCount {
-            destination: slice, ..
-        } => slice.root == root,
-        Effect::BoundedOpaque { registers, .. } => registers.iter().any(|name| name == root),
-        Effect::X86WideMultiply {
-            bits, registers, ..
-        }
-        | Effect::X86Divide {
-            bits, registers, ..
-        } => root == registers.accumulator() || *bits != 8 && root == registers.data(),
-        _ => false,
-    }
-}
-
-/// Whether the `pushed` words, the last first, are `words` for a call and
-/// nothing but saved registers below them.
-fn takes(pushed: &[Option<String>], words: usize) -> bool {
-    let saved = |word: &Option<String>| {
-        matches!(
-            word.as_deref(),
-            Some("x86_16_bp" | "x86_16_si" | "x86_16_di" | "x86_16_ds")
-        )
-    };
-    words <= pushed.len() && pushed[words..].iter().all(saved)
+    x86_16_interrupts::register_writes(effect)
+        .iter()
+        .any(|(slice, _)| slice.root == root)
 }
 
 /// The argument words a modelled call may pass: what its callee removes,
@@ -599,54 +671,94 @@ fn passed(
     words(callee.accessed_words()?, X86_16WordsSource::CalleeList)
 }
 
-/// The words pushed at the end of `before`, the last one first, each with the
-/// register it was read from if it was: back to the last call or the last
-/// other change of `sp`.
-fn pushed_words(before: &[InstructionIr]) -> Vec<Option<String>> {
-    let mut words = Vec::new();
-    for instruction in before.iter().rev() {
-        let effects = &instruction.effects;
-        if effects.iter().any(|effect| {
-            matches!(
-                effect,
-                Effect::Call { .. } | Effect::AbiCall { .. } | Effect::Opaque { .. }
-            )
-        }) {
-            break;
+/// Whether on every path to instruction `index` of block `block` the pushes
+/// since the last call or other change of `sp` are `words` for a call and
+/// nothing but registers below them, and then the addresses of the pushes of
+/// those the convention does not preserve.
+fn takes(
+    graph: &FunctionGraph,
+    lifted: &[IrBlock],
+    block: usize,
+    index: usize,
+    words: usize,
+) -> Option<Vec<u64>> {
+    // Each path back: the block, where in it to go on, and how many of the
+    // words are still to be found.
+    let mut paths = vec![(block, index, words)];
+    let mut entered = HashSet::new();
+    let mut saves = Vec::new();
+    'path: while let Some((block, index, mut needed)) = paths.pop() {
+        for instruction in lifted[block].instructions[..index].iter().rev() {
+            let effects = &instruction.effects;
+            if effects.iter().any(|effect| {
+                matches!(
+                    effect,
+                    Effect::Call { .. } | Effect::AbiCall { .. } | Effect::Opaque { .. }
+                )
+            }) {
+                if needed > 0 {
+                    return None;
+                }
+                continue 'path;
+            }
+            if !effects
+                .iter()
+                .any(|effect| writes_register(effect, X86_16_STACK_POINTER))
+            {
+                continue;
+            }
+            let [
+                Effect::Write {
+                    destination: Location::Memory { bits: 16, .. },
+                    value,
+                    ..
+                },
+                Effect::Write {
+                    value:
+                        Value::Binary {
+                            op: BinaryOp::Subtract,
+                            ..
+                        },
+                    ..
+                },
+            ] = effects.as_slice()
+            else {
+                if needed > 0 {
+                    return None;
+                }
+                continue 'path;
+            };
+            let register = match value {
+                Value::Read { location } => match location.as_ref() {
+                    Location::Register { slice } => Some(slice),
+                    _ => None,
+                },
+                _ => None,
+            };
+            if needed > 0 {
+                needed -= 1;
+            } else if !x86_16_stack::saved_register(&register?.root) {
+                saves.push(instruction.address);
+            }
         }
-        if !effects
+        let start = graph.blocks[block].start;
+        let mut entered_from = 0;
+        for (from, _) in graph
+            .blocks
             .iter()
-            .any(|effect| writes_register(effect, X86_16_STACK_POINTER))
+            .enumerate()
+            .filter(|(_, from)| from.successors.contains(&start))
         {
-            continue;
+            entered_from += 1;
+            if entered.insert((from, needed)) {
+                paths.push((from, lifted[from].instructions.len(), needed));
+            }
         }
-        let [
-            Effect::Write {
-                destination: Location::Memory { bits: 16, .. },
-                value,
-                ..
-            },
-            Effect::Write {
-                value:
-                    Value::Binary {
-                        op: BinaryOp::Subtract,
-                        ..
-                    },
-                ..
-            },
-        ] = effects.as_slice()
-        else {
-            break;
-        };
-        words.push(match value {
-            Value::Read { location } => match location.as_ref() {
-                Location::Register { slice } => Some(slice.root.to_string()),
-                Location::Memory { .. } => None,
-            },
-            _ => None,
-        });
+        if (start == graph.entry || entered_from == 0) && needed > 0 {
+            return None;
+        }
     }
-    words
+    Some(saves)
 }
 
 /// The constant `ax` holds at the end of `before`, if the block shows it.
@@ -659,19 +771,9 @@ fn constant_ax(before: &[InstructionIr]) -> Option<u16> {
                     value,
                     ..
                 } if slice.root == "x86_16_ax" => {
-                    return match value {
-                        Value::Constant { value, .. } if is_register(slice, "x86_16_ax") => {
-                            Some(*value as u16)
-                        }
-                        // `xor ax,ax` and `sub ax,ax`.
-                        Value::Binary {
-                            op: BinaryOp::Xor | BinaryOp::Subtract,
-                            left,
-                            right,
-                            ..
-                        } if is_register(slice, "x86_16_ax") && left == right => Some(0),
-                        _ => None,
-                    };
+                    return x86_16_interrupts::constant(value)
+                        .filter(|_| is_register(slice, "x86_16_ax"))
+                        .map(|value| value as u16);
                 }
                 Effect::Call { .. } | Effect::AbiCall { .. } | Effect::Opaque { .. } => {
                     return None;

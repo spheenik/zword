@@ -46,7 +46,7 @@ use super::hir::{
 };
 use std::collections::{HashMap, HashSet};
 
-use crate::ir::{BinaryOp, CallConvention};
+use crate::ir::{BinaryOp, CallConvention, X86_16Call, X86_16Site, X86_16WordsSource};
 use crate::ssa::Variable;
 
 /// Deepest expression the scan of a reader follows; deeper ones are not
@@ -846,7 +846,10 @@ impl Planner<'_> {
         for (index, node) in nodes.iter().enumerate() {
             match node {
                 Node::Stmt(Stmt::Effect { value, .. })
-                    if matches!(self.function.value(*value).op, Op::OpaqueEffect { .. })
+                    // A note has no place for inputs, so a statement
+                    // that shows some stays.
+                    if matches!(&self.function.value(*value).op, Op::OpaqueEffect { x86_16, .. }
+                        if x86_16.as_ref().is_none_or(|x86_16| x86_16.inputs.is_empty()))
                         && !self.plan.is_quiet(*value) =>
                 {
                     let host = self.note_host(nodes, index, *value);
@@ -1186,7 +1189,12 @@ impl Planner<'_> {
                     if part_of_call {
                         self.plan.quiet[id as usize] = true;
                     } else if recorded.contains(&id)
-                        && self.shown_to_every_call(id, block_index, position + 1)
+                        && self.shown_to_every_call(
+                            id,
+                            (offset, bytes),
+                            sp,
+                            (block_index, position + 1),
+                        )
                     {
                         self.plan.quiet[id as usize] = true;
                         self.plan.quiet_argument_stores += 1;
@@ -1232,20 +1240,41 @@ impl Planner<'_> {
     }
 
     /// Whether every call that may see the word `store` wrote, on the paths
-    /// from `position` of block `block`, shows it as an argument or is
-    /// passed by the walk that found it: its own argument words are all
+    /// from `from` (a block and a position in it), shows it as an argument or
+    /// is passed by the walk that found it: its own argument words are all
     /// found. Where one does not, the store is what says the word is there.
-    fn shown_to_every_call(&self, store: ValueId, block: usize, position: usize) -> bool {
+    /// The word, `bytes` wide at the entry-relative `offset`, is gone after a
+    /// call that shows it and whose words the callee pops or the caller
+    /// removes right after it. Past a call that leaves them, a later call may
+    /// see it until `sp` is known to be above it or something is stored over
+    /// it.
+    fn shown_to_every_call(
+        &self,
+        store: ValueId,
+        (offset, bytes): (i64, i64),
+        sp: VarId,
+        from: (usize, usize),
+    ) -> bool {
         let function = self.function;
-        let mut entered = vec![false; function.blocks.len()];
-        let mut paths = vec![(block, position)];
-        while let Some((block, position)) = paths.pop() {
+        // By whether a call has shown the word.
+        let mut entered = vec![[false; 2]; function.blocks.len()];
+        let mut paths = vec![(from, false)];
+        while let Some(((block, position), mut shown)) = paths.pop() {
             let block = &function.blocks[block];
             let mut reaches_end = true;
             for &id in block.body.iter().skip(position) {
-                if !matches!(function.value(id).op, Op::Call(_)) {
-                    continue;
+                if shown
+                    && let Op::Store { addr, v, .. } = function.value(id).op
+                    && let Some(at) = entry_stack_offset(function, addr, sp)
+                    && at < offset + bytes
+                    && offset < at + i64::from(function.value(v).bits.div_ceil(8))
+                {
+                    reaches_end = false;
+                    break;
                 }
+                let Op::Call(site) = &function.value(id).op else {
+                    continue;
+                };
                 let Some(call) = self.calls.of_value(id) else {
                     return false;
                 };
@@ -1254,17 +1283,32 @@ impl Planner<'_> {
                     .iter()
                     .any(|arg| arg.store == Some(store))
                 {
-                    reaches_end = false;
-                    break;
-                }
-                if call.arity == super::calls::Source::Unknown {
+                    shown = true;
+                    if matches!(
+                        site.convention,
+                        Some(CallConvention::X86_16(X86_16Call {
+                            site: Some(X86_16Site {
+                                words: Some(words),
+                                ..
+                            }),
+                            ..
+                        })) if words.source != X86_16WordsSource::CalleeList
+                    ) {
+                        reaches_end = false;
+                        break;
+                    }
+                } else if call.arity == super::calls::Source::Unknown
+                    // Once shown, only a call with `sp` at or below the word
+                    // can still have it.
+                    && !(shown && sp_at_call(function, site, sp).is_some_and(|at| at > offset))
+                {
                     return false;
                 }
             }
             if reaches_end {
                 for &next in &block.succs {
-                    if !std::mem::replace(&mut entered[next as usize], true) {
-                        paths.push((next as usize, 0));
+                    if !std::mem::replace(&mut entered[next as usize][usize::from(shown)], true) {
+                        paths.push(((next as usize, 0), shown));
                     }
                 }
             }

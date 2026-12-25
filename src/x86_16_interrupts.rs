@@ -4,15 +4,20 @@
 //! registers the function itself set since its entry and since the last call
 //! or interrupt, on every path there.
 
-use std::collections::HashMap;
+use std::collections::BTreeMap;
 
 use crate::ir::{
     BinaryOp, Effect, IrBlock, Location, RegisterSlice, Value, X86_16_ROOT_PREFIX,
     X86_16EffectKind, X86BitUpdate, X86Flag, X86StringOp,
 };
+use crate::x86_16_flow::{Block, Flow, fixpoint};
 
 /// The registers that can be shown, two bits each in a mask of set bytes.
 const SHOWN: [&str; 9] = ["ax", "bx", "cx", "dx", "si", "di", "ds", "es", "bp"];
+
+/// The registers of [`SHOWN`] that calls and services hand back as they were,
+/// one bit each: `si`, `di` and `bp`.
+const HANDED_BACK: u16 = 1 << 4 | 1 << 5 | 1 << 8;
 
 /// The services of INT 21h by their number in AH, with their documented
 /// input registers. A service whose inputs depend on a subfunction is not
@@ -56,54 +61,43 @@ struct State {
     ah: Option<u8>,
     /// STD set DF.
     downwards: bool,
+    /// The registers of [`SHOWN`], one bit each, that may hold an address in
+    /// the function's own frame.
+    frames: u16,
 }
 
 const ENTRY: State = State {
     set: 0,
     ah: None,
     downwards: false,
+    frames: 0,
 };
 
 /// Fill in what each software interrupt of `blocks` reads, and whether an
 /// STD of the function set the direction of each string instruction.
-pub(super) fn mark_inputs(blocks: &mut [IrBlock], entry: u64) {
-    let index: HashMap<u64, usize> = blocks
+/// `restored` has, by the instruction that pops them, the registers given back
+/// what a push saved, each with that push: they are set as they were there.
+pub(super) fn mark_inputs(
+    blocks: &mut [IrBlock],
+    entry: u64,
+    restored: &BTreeMap<u64, Vec<(&str, u64)>>,
+) {
+    let walked: Vec<Block> = blocks
         .iter()
-        .enumerate()
-        .map(|(index, block)| (block.start, index))
+        .map(|block| Block {
+            start: block.start,
+            successors: &block.successors,
+            addresses: block.instructions.iter().map(|at| at.address).collect(),
+        })
         .collect();
-    let Some(&first) = index.get(&entry) else {
-        return;
-    };
-    let mut entered: Vec<Option<State>> = vec![None; blocks.len()];
-    entered[first] = Some(ENTRY);
-    let mut work = vec![first];
-    while let Some(at) = work.pop() {
-        let Some(mut state) = entered[at] else {
-            continue;
-        };
-        for instruction in &blocks[at].instructions {
-            for effect in &instruction.effects {
-                step(&mut state, effect);
-            }
+    let found = fixpoint(&walked, entry, ENTRY, restored, |state, block, at| {
+        for effect in &blocks[block].instructions[at].effects {
+            step(state, effect);
         }
-        for successor in &blocks[at].successors {
-            let Some(&next) = index.get(successor) else {
-                continue;
-            };
-            let joined = entered[next].map_or(state, |known| State {
-                set: known.set & state.set,
-                ah: known.ah.filter(|&ah| state.ah == Some(ah)),
-                downwards: known.downwards && state.downwards,
-            });
-            if entered[next] != Some(joined) {
-                entered[next] = Some(joined);
-                work.push(next);
-            }
-        }
-    }
-    for (block, state) in blocks.iter_mut().zip(entered) {
-        let Some(mut state) = state else {
+    });
+    drop(walked);
+    for (block, state) in blocks.iter_mut().zip(&found.entered) {
+        let Some(mut state) = *state else {
             continue;
         };
         for instruction in &mut block.instructions {
@@ -132,11 +126,12 @@ pub(super) fn mark_inputs(blocks: &mut [IrBlock], entry: u64) {
                             .chain(inputs.iter().copied())
                             .map(named)
                             .collect(),
-                        None => set_registers(state.set, number),
+                        None => set_registers(&state, number),
                     };
                 }
                 step(&mut state, effect);
             }
+            found.restore(&mut state, instruction.address);
         }
     }
 }
@@ -160,14 +155,19 @@ fn slice(name: &str, low_bit: u8, bits: u8) -> RegisterSlice {
     }
 }
 
-/// The registers of `set`, each whole or by the half that is set. Only the
-/// video services take `bp`.
-fn set_registers(set: u32, number: u8) -> Vec<RegisterSlice> {
+/// The registers set in `state`, each whole or by the half that is set. Only
+/// the video services take `bp`: those that write a string or load a font, and
+/// where `ah` is not known, any handed something else than the frame.
+fn set_registers(state: &State, number: u8) -> Vec<RegisterSlice> {
+    let takes_frame = number == 0x10
+        && state.ah.map_or(state.frames & frame_bit("bp") == 0, |ah| {
+            matches!(ah, 0x10 | 0x11 | 0x13)
+        });
     SHOWN
         .iter()
         .enumerate()
-        .filter(|&(_, &name)| name != "bp" || number == 0x10)
-        .filter_map(|(index, name)| match set >> (2 * index) & 3 {
+        .filter(|&(_, &name)| name != "bp" || takes_frame)
+        .filter_map(|(index, name)| match state.set >> (2 * index) & 3 {
             0 => None,
             1 => Some(slice(name, 0, 8)),
             2 => Some(slice(name, 8, 8)),
@@ -176,43 +176,80 @@ fn set_registers(set: u32, number: u8) -> Vec<RegisterSlice> {
         .collect()
 }
 
+impl Flow for State {
+    const UNREACHED: Self = Self {
+        set: u32::MAX,
+        ah: None,
+        downwards: true,
+        frames: 0,
+    };
+
+    fn join(self, other: Self) -> Self {
+        Self {
+            set: self.set & other.set,
+            ah: self.ah.filter(|&ah| other.ah == Some(ah)),
+            downwards: self.downwards && other.downwards,
+            frames: self.frames | other.frames,
+        }
+    }
+
+    fn restore(&mut self, root: &str, saved: Self) {
+        let Some(index) = shown_index(root) else {
+            return;
+        };
+        let bytes = 3 << (2 * index);
+        self.set = self.set & !bytes | saved.set & bytes;
+        self.frames = self.frames & !(1 << index) | saved.frames & 1 << index;
+    }
+}
+
+fn shown_index(root: &str) -> Option<usize> {
+    root.strip_prefix(X86_16_ROOT_PREFIX)
+        .and_then(|name| SHOWN.iter().position(|&shown| shown == name))
+}
+
+/// The bit of [`State::frames`] of the register `name` of [`SHOWN`].
+fn frame_bit(name: &str) -> u16 {
+    SHOWN
+        .iter()
+        .position(|&shown| shown == name)
+        .map_or(0, |index| 1 << index)
+}
+
+/// Whether `value` is computed from `sp`, or from a register that holds the
+/// frame.
+fn frame_address(value: &Value, frames: u16) -> bool {
+    let stack = |slice: &RegisterSlice| {
+        slice.root == crate::ir::X86_16_STACK_POINTER
+            || shown_index(&slice.root).is_some_and(|index| frames & 1 << index != 0)
+    };
+    match value {
+        Value::Read { location } => {
+            matches!(location.as_ref(), Location::Register { slice } if stack(slice))
+        }
+        Value::Address { address, .. } => {
+            address.base.as_ref().is_some_and(stack) || address.index.as_ref().is_some_and(stack)
+        }
+        Value::Binary { left, right, .. } => {
+            frame_address(left, frames) || frame_address(right, frames)
+        }
+        _ => false,
+    }
+}
+
 fn step(state: &mut State, effect: &Effect) {
     match effect {
-        Effect::Call { .. } | Effect::AbiCall { .. } => *state = ENTRY,
+        Effect::Call { .. } | Effect::AbiCall { .. } => forget(state),
         Effect::X86FlagUpdate {
             flag: X86Flag::Direction,
             update,
         } => state.downwards = *update == X86BitUpdate::Set,
-        Effect::Write {
-            destination: Location::Register { slice },
-            value,
-            ..
-        } => write(state, slice, Some(value)),
-        Effect::X86RotateCarry {
-            destination: Location::Register { slice },
-            ..
-        }
-        | Effect::X86BitCount {
-            destination: slice, ..
-        } => write(state, slice, None),
-        Effect::X86LoadAh => write(state, &slice("ax", 8, 8), None),
-        Effect::X86WideMultiply {
-            bits, registers, ..
-        }
-        | Effect::X86Divide {
-            bits, registers, ..
-        } => {
-            write(state, &whole(registers.accumulator()), None);
-            if *bits != 8 {
-                write(state, &whole(registers.data()), None);
-            }
-        }
         Effect::BoundedOpaque {
             registers,
             x86_16: Some(x86_16),
             ..
         } => match x86_16.kind {
-            X86_16EffectKind::Interrupt { .. } => *state = ENTRY,
+            X86_16EffectKind::Interrupt { .. } => forget(state),
             // What a port or a load hands the function is its to pass on.
             X86_16EffectKind::Port
             | X86_16EffectKind::String {
@@ -234,15 +271,74 @@ fn step(state: &mut State, effect: &Effect) {
             }
             _ => {}
         },
-        // These write no register.
         Effect::Write { .. }
         | Effect::X86RotateCarry { .. }
-        | Effect::Flags { .. }
+        | Effect::X86BitCount { .. }
+        | Effect::X86WideMultiply { .. }
+        | Effect::X86Divide { .. }
+        | Effect::X86CountBranch { .. } => {
+            for (slice, value) in register_writes(effect) {
+                write(state, &slice, value);
+            }
+        }
+        // These write no register.
+        Effect::Flags { .. }
         | Effect::X86FlagUpdate { .. }
         | Effect::Branch { .. }
-        | Effect::DiscardLoad { .. } => {}
-        // An instruction that is not modeled may have written AH.
-        _ => state.ah = None,
+        | Effect::DiscardLoad { .. }
+        | Effect::Return { .. }
+        | Effect::Nop => {}
+        // An instruction that is not modeled may have written any register
+        // and the direction flag.
+        _ => forget(state),
+    }
+}
+
+/// Forget what was set. The registers of [`HANDED_BACK`] are taken to keep
+/// what they hold.
+fn forget(state: &mut State) {
+    *state = State {
+        frames: state.frames & HANDED_BACK,
+        ..ENTRY
+    };
+}
+
+/// The registers `effect` writes, each with what it writes where the effect
+/// says so. A call and an instruction that is not modeled may write any, which
+/// is not listed.
+pub(super) fn register_writes(effect: &Effect) -> Vec<(RegisterSlice, Option<&Value>)> {
+    match effect {
+        Effect::Write {
+            destination: Location::Register { slice },
+            value,
+            ..
+        } => vec![(slice.clone(), Some(value))],
+        Effect::X86RotateCarry {
+            destination: Location::Register { slice },
+            ..
+        }
+        | Effect::X86BitCount {
+            destination: slice, ..
+        } => vec![(slice.clone(), None)],
+        Effect::X86CountBranch {
+            counter,
+            decrement: true,
+            ..
+        } => vec![(counter.clone(), None)],
+        Effect::BoundedOpaque { registers, .. } => {
+            registers.iter().map(|root| (whole(root), None)).collect()
+        }
+        Effect::X86WideMultiply {
+            bits, registers, ..
+        }
+        | Effect::X86Divide {
+            bits, registers, ..
+        } => [registers.accumulator()]
+            .into_iter()
+            .chain((*bits != 8).then(|| registers.data()))
+            .map(|root| (whole(root), None))
+            .collect(),
+        _ => Vec::new(),
     }
 }
 
@@ -256,11 +352,7 @@ fn whole(root: &str) -> RegisterSlice {
 
 /// The function writes `value`, where it is known, to `into`.
 fn write(state: &mut State, into: &RegisterSlice, value: Option<&Value>) {
-    let Some(index) = into
-        .root
-        .strip_prefix(X86_16_ROOT_PREFIX)
-        .and_then(|name| SHOWN.iter().position(|&shown| shown == name))
-    else {
+    let Some(index) = shown_index(&into.root) else {
         return;
     };
     let bytes = match (into.low_bit, into.bits) {
@@ -269,6 +361,12 @@ fn write(state: &mut State, into: &RegisterSlice, value: Option<&Value>) {
         _ => 3,
     };
     state.set |= bytes << (2 * index);
+    let held = value.is_some_and(|value| frame_address(value, state.frames));
+    // A write of one half leaves what the other holds.
+    if bytes == 3 {
+        state.frames &= !(1 << index);
+    }
+    state.frames |= u16::from(held) << index;
     if index == 0 && bytes & 2 != 0 {
         let high = 8 - u32::from(into.low_bit);
         state.ah = value.and_then(constant).map(|value| (value >> high) as u8);
@@ -277,7 +375,7 @@ fn write(state: &mut State, into: &RegisterSlice, value: Option<&Value>) {
 
 /// The constant `value` is, also as XOR or SUB of a value with itself
 /// clears.
-fn constant(value: &Value) -> Option<u128> {
+pub(super) fn constant(value: &Value) -> Option<u128> {
     match value {
         Value::Constant { value, .. } => Some((*value).into()),
         Value::Binary {

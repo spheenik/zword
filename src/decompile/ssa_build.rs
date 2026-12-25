@@ -70,6 +70,11 @@ pub struct BuildOptions {
     /// (`Arm32SystemOp::more_reads`, semantic profile bit 86): the write
     /// of the call number to R7 before `svc 0` is an input of the call.
     pub arm32_svc_registers: bool,
+    /// Join unknown values of a 16-bit x86 register into one unknown only
+    /// where all of them are unknowns of that register (semantic profile
+    /// bit 89). The unknown of a merge is named after the phi's register,
+    /// which would misname what was copied from another one.
+    pub x86_16_own_unknowns: bool,
 }
 
 impl Default for BuildOptions {
@@ -81,6 +86,7 @@ impl Default for BuildOptions {
             call_results: false,
             aarch64_ccmp_flags: false,
             arm32_svc_registers: false,
+            x86_16_own_unknowns: false,
         }
     }
 }
@@ -5785,15 +5791,39 @@ impl<'a> Builder<'a> {
 
     /// Whether a phi input is an unknown: uncreated, created, or a phi
     /// already found to merge only unknowns.
-    fn input_is_unknown(&self, reach: Reach, merged: &IdMap<ValueId, bool>) -> bool {
+    /// With `own`, only an unknown of that variable counts.
+    fn input_is_unknown(
+        &self,
+        reach: Reach,
+        merged: &IdMap<ValueId, bool>,
+        own: Option<VarId>,
+    ) -> bool {
+        let allowed = |var: VarId| own.is_none_or(|own| own == var);
         match reach {
-            Reach::Lazy { .. } | Reach::Dropped(_) => true,
+            Reach::Dropped(_) => true,
+            Reach::Lazy { var, .. } => allowed(var),
             Reach::Value(id) => match &self.function.values[id as usize].op {
-                Op::Unknown { .. } => true,
-                Op::Phi { .. } => merged.get(&id).copied().unwrap_or(false),
+                Op::Unknown { var, .. } => allowed(*var),
+                Op::Phi { var, .. } => allowed(*var) && merged.get(&id).copied().unwrap_or(false),
                 _ => false,
             },
         }
+    }
+
+    /// The variable whose own unknowns alone `phi` may merge into one
+    /// (`BuildOptions::x86_16_own_unknowns`). `None`: any unknowns merge.
+    fn own_unknowns_only(&self, phi: ValueId) -> Option<VarId> {
+        if !self.options.x86_16_own_unknowns {
+            return None;
+        }
+        let Op::Phi { var, .. } = self.function.values[phi as usize].op else {
+            return None;
+        };
+        matches!(
+            &self.function.vars[usize::from(var)].variable,
+            Variable::Register { root } if root.starts_with(crate::ir::X86_16_ROOT_PREFIX)
+        )
+        .then_some(var)
     }
 
     /// Give every phi its inputs. A phi that merges only unknown values,
@@ -5820,9 +5850,10 @@ impl<'a> Builder<'a> {
                     .get(&phi)
                     .map_or(&[][..], |inputs| inputs.as_slice());
                 self.budget.spend(inputs.len() as u64 + 1)?;
+                let own = self.own_unknowns_only(phi);
                 if inputs
                     .iter()
-                    .any(|&(_, reach)| !self.input_is_unknown(reach, &merged))
+                    .any(|&(_, reach)| !self.input_is_unknown(reach, &merged, own))
                 {
                     merged.insert(phi, false);
                     changed = true;

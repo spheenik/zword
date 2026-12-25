@@ -90,6 +90,10 @@ where they exist:
 - `loop`, `loope`, `loopne` and `jcxz`, counting in `cx`. With the address-size
   prefix, `loope` and `loopne` count in `ecx` and stay unsupported.
 
+Where paths join and each leaves a register unknown, the register is one unknown
+after the join, named after it. Where one of the paths only copied an unknown
+of another register into it, as `mov cx,bx` does, the values stay apart.
+
 Some instructions are bounded instead: each shows as an opaque statement that
 says which it is, and leaves the function partial.
 
@@ -115,10 +119,13 @@ instruction is known to go downwards. What an interrupt reads is not known. For
 `int 21h` with a service number in `ah` that is constant at the site and one of
 those in `DOS_SERVICES` (`src/x86_16_interrupts.rs`), the documented inputs of
 that service are shown. For every other interrupt the statement shows those of
-`ax`, `bx`, `cx`, `dx`, `si`, `di`, `ds` and `es` (and `bp` for `int 10h`)
-that the function has set since its entry and since the last call or
-interrupt. A register it was entered with is not shown, though the service may
-read it.
+`ax`, `bx`, `cx`, `dx`, `si`, `di`, `ds` and `es` that the function has set
+since its entry and since the last call or interrupt. A register it was entered
+with, or that a `pop` gave back what a `push` of it saved, is not shown, though
+the service may read it. `bp` is shown for `int 10h` only, where `ah` is 10h,
+11h or 13h, or is not known and `bp` cannot hold an address in the function's
+own frame. A copy of such an address is followed from register to register and
+through a `pop` that gives a register back, not through memory.
 
 Left unsupported, each as an explicit opaque effect: `iret`, far transfers
 without a relocation record, indirect far transfers, `ins`/`outs`, `lock`
@@ -280,8 +287,14 @@ What decides a call, in this order:
 3. `caller cleanup`: the callee is unknown, imported or called through a
    pointer, and the caller removes right after the call (`add sp,N`, or `pop`s
    into `ax`, `bx`, `cx`, `dx` or `es`) exactly the words it pushed since the
-   call before or the start of the block. It may remove fewer only where the
-   words left are pushes of `bp`, `si`, `di` or `ds`. A `pop` counts only where
+   call before, the last other change of `sp` or the function's entry, on every
+   path to it. It may remove fewer only where the words left are pushes of
+   `bp`, `si`, `di` or `ds`, popped back or not (that is looked at only for the
+   words counted below), or of another register where every way the word leaves
+   the stack is a `pop` back into it, as `push es` before the arguments and
+   `pop es` after their removal, and what each such `pop` wrote is read or the
+   function is left with it (not where it is written first, or a call comes
+   first). A `pop` counts only where
    its register is written before it is read, with no transfer between, and
    never for an imported callee, whether it is called directly or through a
    thunk (`jmp far IMPORT`). The callee is taken to return as it was called
@@ -364,9 +377,14 @@ every argument.
 
 Whatever gives the number, each of those words has to be one that a push put
 there, on every path to the call. Words counted from the callee's accesses
-also need every other word still pushed above them to be a saved `bp`, `si`,
-`di` or `ds`, one that only ever leaves the stack back into the register it was
-read from, and `sp` known at the call. A callee that accesses none passes none
+also need every other word still pushed above them to be a saved register, one
+that only ever leaves the stack back into the register it was read from, and
+`sp` known at the call. A `pop` into `ax`, `bx`, `cx`, `dx` or `es` saves in
+this way only where the function reads what it wrote: leaving the function is
+no read here, and a call reads only its operands. A word below the frame that was stored
+through a register other than `sp` and `bp`, as in `sub sp,2`, `mov bx,sp`,
+`mov ss:[bx],ax`, counts as such a word: an argument may be built there. One
+stored through `ds` is not seen. A callee that accesses none passes none
 only where no other word is pushed for a call.
 
 A call shows either all those words or none: where the store of one is not
@@ -380,17 +398,30 @@ writing it, or raises a software interrupt that may take one of them that is
 not yet written, is taken to have arguments in registers. Its calls show the stack words followed by
 `/* , more arguments unknown */`, and the function stays partial. A push of
 `ax`, `bx`, `cx`, `dx` or `es` is counted as a read where the pushed word is an
-argument of a call whose words are counted; any other push of a register saves
-it or makes room. A read of `ax`, `bx`, `cx`, `dx` or `es` by a direct callee
+argument of a call whose words are counted, or is loaded from its stack slot
+other than by a `pop` into that register, as in `mov bx,[bp-2]` or `push dx`,
+`pop es`, and a push of `si` or `di` where its word is proven loaded into
+another register, as `push si`, `pop bx`. Any other push of a register is not
+counted: it saves the register,
+makes room, or its word is not seen to be read, which covers a word handed to a
+call whose words are not counted and, past a call that is not modelled, a
+`pop` into another register. A register popped back into itself holds what it
+was entered with again where it did at the push, so a later read of it counts.
+A `pop` of a word that cannot be placed, as past a call that is not modelled,
+may give back any register pushed before it: where one of those was not written
+yet, a read of what the `pop` wrote marks the callee as taking arguments in
+registers, and is not passed up. A `pop` right after a push takes that word.
+A read of `ax`, `bx`, `cx`, `dx` or `es` by a direct callee
 of that callee counts too where the callee has not written the register before
 the call, as far down as callees are looked at; `si` and `di`, which a callee
-preserves by convention, are not passed up. What an interrupt may take is not
-passed up either, as what a handler reads is not known. `int 21h` with a
-constant service number in `ah` that is listed in `DOS_SERVICES`
-(`src/x86_16_interrupts.rs`) may take that service's documented inputs only;
-any other interrupt may take every one of the registers. A callee
-that is called through a pointer, imported or not listed is
-assumed to take its arguments on the stack only. Where a call rests
+preserves by convention, are not passed up. `int 21h` with a constant service
+number in `ah` that is listed in `DOS_SERVICES` (`src/x86_16_interrupts.rs`)
+reads that service's documented inputs, and those are passed up like the reads
+of an instruction. Any other interrupt may take every one of the registers;
+that is not passed up, as what a handler reads is not known. A callee
+that is called through a pointer or imported, or whose code is not looked at
+(past the depth callees are judged to, say), is assumed to take its arguments
+on the stack only. Where a call rests
 on its caller's cleanup, the `// assumes:` line says so.
 
 The words of a call may be pushed before an earlier one, as in `f(a, g(b))`.
@@ -403,6 +434,9 @@ differently join.
 
 A store is not printed where a call's argument list was read from it and every
 call the word may reach from there shows it or has all of its own words found.
+A word that its callee pops or its caller removes right after the call reaches
+no further; one left on the stack may reach every later call, unless `sp` is
+known to be above it there or something is stored over it.
 A push no call shows stays a store, and so does one into a slot that the
 function also uses as a local object whose address it hands out.
 
