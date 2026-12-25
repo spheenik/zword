@@ -426,6 +426,14 @@ pub(crate) fn incoming_params(
     if params.is_empty() {
         return (None, params);
     }
+    // 16-bit x86 parameters are the words of the frame, and every access
+    // to one is written through its name.
+    if matches!(convention, crate::ir::CallConvention::X86_16(_)) {
+        for param in &mut params {
+            param.bits = 16;
+        }
+        return (Some(sp), params);
+    }
     for value in &function.values {
         if let Op::Load { addr, .. } = &value.op
             && value.bits <= 64

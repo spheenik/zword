@@ -545,7 +545,7 @@ fn a_body_read_while_the_capture_failed_is_not_remembered() {
     let mut reads = StoredReads::new(PathBuf::from("unused"), "unused".to_owned());
     reads.use_owned_snapshot(handle.owned_snapshot().expect("a verified capture"));
     let convention = CallConvention::SysvAmd64;
-    let key = (0x1000_u64, std::mem::discriminant(&convention));
+    let key = (0x1000_u64, convention);
     let remembered = |reads: &StoredReads| reads.bodies.lock().unwrap().contains_key(&key);
     // The reader's own handle opens while the capture reads well.
     assert!(reads.image().is_some());

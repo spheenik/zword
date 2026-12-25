@@ -156,9 +156,14 @@ fn has_unaccounted_gaps(graph: &FunctionGraph) -> bool {
 }
 
 fn warnings_leave_gaps(status: AnalysisStatus, warnings: &[String]) -> bool {
+    // Evidence about the callees says nothing of this graph's own gaps.
+    let mut own = warnings
+        .iter()
+        .filter(|warning| !warning.starts_with(crate::x86_16_calls::CALLEE_STACK_WARNING_PREFIX))
+        .peekable();
     status != AnalysisStatus::Complete
-        && (warnings.is_empty()
-            || warnings.iter().any(|warning| {
+        && (own.peek().is_none()
+            || own.any(|warning| {
                 !ACCOUNTED_GRAPH_WARNINGS
                     .iter()
                     .any(|prefix| warning.starts_with(prefix))

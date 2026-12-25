@@ -2031,6 +2031,13 @@ impl<S: Sink> Lower<'_, S> {
                 CallConvention::I386(call) if call.basis == crate::ir::I386Basis::CalleeReturns => {
                     IssueKind::UnprovenI386Stack
                 }
+                CallConvention::X86_16(call)
+                    if call
+                        .site
+                        .is_some_and(|site| site.basis == crate::ir::I386Basis::CalleeReturns) =>
+                {
+                    IssueKind::UnprovenX86_16Stack
+                }
                 _ => IssueKind::InferredCallAbi,
             });
             let kind = self

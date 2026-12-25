@@ -129,6 +129,9 @@ pub struct EmitStats {
     pub calls_with_arguments: u32,
     pub low_confidence_arguments: u32,
     pub tokens: u32,
+    /// Some argument list, a call's or the function's own, says it is not
+    /// known.
+    pub unknown_arguments: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -1521,7 +1524,9 @@ impl Printer<'_> {
                 return;
             }
             if !pointer_ok && self.pointer_expression(id) {
-                let integer = if self.decls.word32 {
+                let integer = if self.function.value(id).bits == 16 && self.summary.x86_16 {
+                    "uint16_t"
+                } else if self.decls.word32 {
                     "uint32_t"
                 } else {
                     "uint64_t"
@@ -2668,6 +2673,19 @@ impl Printer<'_> {
         if self.inferred() && self.pointer_step(line, id, min) {
             return;
         }
+        // The address of a 16-bit x86 parameter, an offset in the stack
+        // segment.
+        if let Some((name, at)) = self.parameter_bytes(id) {
+            self.token(
+                line,
+                "(uint16_t)",
+                TokenKind::Operator,
+                EMPTY_ORIGIN,
+                Basis::Assumed,
+            );
+            self.parameter_address(line, id, &name, at);
+            return;
+        }
         // The address of a named frame slot passed to a call.
         if self.inferred()
             && let Some((index, named)) = self.decls.taken_slot(id)
@@ -3098,10 +3116,55 @@ impl Printer<'_> {
         (bits <= param.bits).then(|| (param.name.clone(), param.bits))
     }
 
+    /// The 16-bit x86 parameter word the frame address `address` lies in,
+    /// and how many bytes into it.
+    fn parameter_bytes(&self, address: ValueId) -> Option<(String, i64)> {
+        if !matches!(
+            self.summary.convention,
+            Some(crate::ir::CallConvention::X86_16(_))
+        ) {
+            return None;
+        }
+        let offset = super::calls::entry_stack_offset(self.function, address, self.stack_sp?)?;
+        self.stack_params.iter().find_map(|param| {
+            let at = offset - param.offset;
+            (0..2).contains(&at).then(|| (param.name.clone(), at))
+        })
+    }
+
+    /// `&name`, or the address `at` bytes into the parameter.
+    fn parameter_address(&mut self, line: &mut Line, address: ValueId, name: &str, at: i64) {
+        let origin = self.function.value(address).origin;
+        let text = if at == 0 {
+            format!("&{name}")
+        } else {
+            format!("((uint8_t*)&{name} + {at})")
+        };
+        self.token(line, &text, TokenKind::Param, origin, Basis::Assumed);
+    }
+
     fn dereference(&mut self, line: &mut Line, id: ValueId, bits: u16, address: ValueId) {
         let value = self.function.value(id);
         // The named-objects layer: a member, or bytes, of one.
         if self.object_dereference(line, id, bits, address) {
+            return;
+        }
+        if let Some((name, at)) = self.parameter_bytes(address) {
+            let value = self.function.value(id);
+            self.cite(line, address);
+            if at != 0 || bits != 16 {
+                let pointer = format!("*({}*)", type_name(bits));
+                self.token(
+                    line,
+                    &pointer,
+                    TokenKind::Operator,
+                    value.origin,
+                    value.basis,
+                );
+                self.parameter_address(line, address, &name, at);
+            } else {
+                self.token(line, &name, TokenKind::Param, value.origin, Basis::Assumed);
+            }
             return;
         }
         // The argument-slots layer: a stack argument by its name.
@@ -4293,6 +4356,7 @@ impl Printer<'_> {
                 let _ = write!(line.text, " /* {} */", super::callees::c_identifier(class));
             }
         }
+        self.stats.unknown_arguments |= unknown_arguments;
         if unknown_arguments && self.valid_c {
             // Valid C: the arguments the text does not know are a comment,
             // and the list holds only the ones it shows.
@@ -8367,6 +8431,11 @@ impl Printer<'_> {
             parts.push(format!(
                 "{} at {} call{} with inferred arguments",
                 crate::x86_32_abi::header_conventions(assumed.iter().map(|call| call.convention))
+                    .or_else(|| {
+                        crate::ir::x86_16_header_conventions(
+                            assumed.iter().map(|call| call.convention),
+                        )
+                    })
                     .unwrap_or_else(|| first
                         .convention
                         .map_or("", |convention| convention.name())
@@ -8891,6 +8960,7 @@ impl Printer<'_> {
             );
         }
         if self.summary.unknown_params.is_some() {
+            self.stats.unknown_arguments = true;
             line.text.push_str("/* unknown arguments */");
         }
         line.text.push_str(") {");
@@ -11126,6 +11196,10 @@ fn emit_with(
             None,
             format!("{} unknown values are read", stats.live_unknowns),
         );
+    }
+    // A 16-bit x86 function is not all there while a list is missing.
+    if stats.unknown_arguments && summary.x86_16 {
+        result.unknown(None, "some arguments are not known");
     }
     if limited {
         result.coverage.output_limited = true;

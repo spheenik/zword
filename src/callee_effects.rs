@@ -1135,16 +1135,16 @@ fn keeps(effect: &Effect) -> bool {
 /// back.
 pub(crate) fn kept_call(effects: &[Effect]) -> Option<CallConvention> {
     match effects {
-        // A 32-bit x86 call whose callee removes its arguments, or the
-        // stack probe: the stack pointer it returns with (IR schema 49,
-        // `crate::x86_32_abi`).
+        // An x86 call after which the stack pointer is elsewhere: a callee
+        // that removes its arguments, or the stack probe (IR schema 49,
+        // `crate::x86_32_abi`; 16-bit x86 under profile bit 89).
         [
             Effect::AbiCall {
-                convention: convention @ CallConvention::I386(_),
+                convention: convention @ (CallConvention::I386(_) | CallConvention::X86_16(_)),
                 ..
             },
             adjustment,
-        ] if crate::x86_32_abi::is_stack_adjustment(adjustment) => Some(*convention),
+        ] if crate::ir::is_call_stack_adjustment(adjustment) => Some(*convention),
         [Effect::AbiCall { convention, .. }, kept @ ..] if !kept.is_empty() => {
             kept.iter().all(keeps).then_some(*convention)
         }
@@ -1153,7 +1153,7 @@ pub(crate) fn kept_call(effects: &[Effect]) -> Option<CallConvention> {
 }
 
 /// The registers a [`kept_call`] instruction hands back, or sets as the
-/// call's convention says (the stack pointer of a 32-bit call).
+/// call's convention says (the stack pointer of an x86 call).
 pub(crate) fn kept_registers(effects: &[Effect]) -> Vec<&str> {
     effects
         .iter()
@@ -1161,7 +1161,7 @@ pub(crate) fn kept_registers(effects: &[Effect]) -> Vec<&str> {
             Effect::Write {
                 destination: Location::Register { slice },
                 ..
-            } if keeps(effect) || crate::x86_32_abi::is_stack_adjustment(effect) => {
+            } if keeps(effect) || crate::ir::is_call_stack_adjustment(effect) => {
                 Some(slice.root.as_str())
             }
             _ => None,

@@ -93,8 +93,8 @@ A 16-bit result is printed as `uint16_t`, with a convention or without one.
 
 A push of `bp`, `si`, `di` or `ds` is not shown where the function restores the
 register before every return. That these four are preserved is the custom of
-Microsoft and Borland C, not something proven, and nothing is assumed about the
-functions called. Where some return does not give the register back, the push
+Microsoft and Borland C, not something proven (see
+[calls](#calls)). Where some return does not give the register back, the push
 is shown as a store, also where another path restores it and no statement reads
 the slot.
 
@@ -111,20 +111,26 @@ Parameters start above the return address, two or four bytes above the entry
 `sp`. The words from there up to the last one accessed are listed as `stack_2`,
 `stack_4` and so on (hex offsets from the entry `sp`), under the line
 `// assumes: stack words above the return address are parameters`. A trailing
-parameter the function never accesses is not listed. A parameter the body
-writes is listed, and its accesses stay raw `sp` arithmetic. A function that
-accesses none declares `()`. At most 12 words are supported.
+parameter the function never accesses is not listed. A function that accesses
+none declares `()`. At most 12 words are supported.
+
+Every access to a listed word is written through its name, a plain assignable C
+parameter: `stack_2 = ...` for the word, `*(uint8_t*)&stack_2` or
+`*(uint8_t*)((uint8_t*)&stack_2 + 1)` for a byte of it, and `(uint16_t)&stack_2` for its
+address. An access wider than a word starts at the first one, as in
+`*(uint32_t*)&stack_2`.
 
 A return that removes bytes (`ret N`, `retf N`, without the segment word) fixes
 the count at N/2 words.
 
-Where the list cannot be known it is printed as `(/* unknown arguments */)`,
-not shortened or left empty, under
+A function that prints `/* unknown arguments */`, in its own header or at a
+call, is partial. Where the list cannot be known it is printed as
+`(/* unknown arguments */)`, not shortened or left empty, under
 `// note: stack parameters are unknown: ...` with one of these reasons:
 
 - the function has no convention;
-- it has a call or a tail call, or an instruction that is not lifted (but see
-  `ret N` below);
+- it has a call that stays [opaque](#calls), a tail call, or an instruction
+  that is not lifted (but see `ret N` below);
 - control leaves the function, or the control flow graph has gaps;
 - a stack access is indexed, such as `[bp+si+6]`, or goes through a stack
   address at an unknown offset or through a word read back from the stack;
@@ -163,8 +169,8 @@ word back is not. Each is shown as an unknown continuation saying which, is not
 counted among the returns that fix the convention, and leaves the function
 partial.
 
-After a call, which may remove its own arguments, or an instruction that is not
-lifted, `sp` is not known, and only words pushed since and not popped count. A
+After an opaque call, which may remove its own arguments, or an instruction
+that is not lifted, `sp` is not known, and only words pushed since and not popped count. A
 join with such a path counts from the join. A return reached that way without
 `sp` restored from a frame, or after a write that may have reached the return
 address, prints as a return but is not proven to be one: the function is
@@ -205,8 +211,95 @@ Other loaded selectors are not compared, also where the one loaded is the one
 already there, as in `push ds`, `pop es`.
 `fs`, `gs`, `les` and `lds` are not lifted.
 
-Calls, their arguments and results, the value of a segment base and
+The arguments and results of calls, the value of a segment base and
 two-register results are not modelled.
+
+### Calls
+
+Where the stack effect of a call can be decided, the walk follows `sp`, `bp`
+and the preserved registers across it. Which pushed words are its arguments is
+not decided: the call prints with `/* unknown arguments */`.
+
+A call pushes 2 bytes (near) or 4 (far). Where the callee's returns take R
+bytes of return address and N more, `sp` ends at its value before the call
+instruction plus (R - pushed) + N. R - pushed is 0, or 2 for `push cs` then a
+near call of a function that returns with `retf`; any other call is refused.
+After the stack probe `sp` is also `ax` lower: at a known place where the block
+sets `ax` to a constant, at an unknown one otherwise.
+
+What decides a call, in this order:
+
+1. `callee ret`: the callee is proven (below);
+2. `callee ret, depth unproven`: the callee is not proven. The function says
+   `16-bit x86 callee stack depth unproven at return` and is partial;
+3. `caller cleanup`: the callee is unknown, imported or called through a
+   pointer, and the caller removes right after the call (`add sp,N`, or `pop`s
+   into `ax`, `bx`, `cx`, `dx` or `es`) exactly the words it pushed since the
+   call before or the start of the block. It may remove fewer only where the
+   words left are pushes of `bp`, `si`, `di` or `ds`. A `pop` counts only where
+   its register is written before it is read, with no transfer between, and
+   never for an imported callee. The callee is taken to return as it was called
+   and to pop nothing;
+4. otherwise the call is opaque, and its text says why.
+
+A callee whose returns contradict each other or end otherwise (`pops-differ`,
+`mixed-returns`, `iret`, `computed-return`) is opaque whatever the caller does.
+
+All but the first are assumptions. So is what a call preserves. `cs` and `sp`
+are as above. A proven callee gives `bp`, `si`, `di`, `ds` and `ss` back; where
+a callee's code changes one of them, its call does too, and where the code
+does not tell, the register is taken as preserved by the custom of the
+compilers and the callee is not proven. `ax`, `bx`, `cx`, `dx`, `es` and the
+flags are lost. The probe's code says it changes only `bx`, `cx`, in its far
+form `dx`, and the flags; its call is still taken to change memory, and it is
+proven only where no jump through data leads to it. The `// assumes:` line
+counts the modelled calls of a function by basis.
+
+The accesses of a function are unknown, and later returns unproven, where
+
+- a callee uses `bp` before it sets it, and so may reach the caller's frame;
+- a call is made with `sp` above its entry value, before it or after it;
+- the address of a parameter, of the return address or of the saved `bp` is
+  stored, pushed as an argument or in a register at a call.
+
+Words below the `sp` a call returns with are gone. The callee may change its
+arguments: the words it pops, or those the caller removes afterwards, and where
+neither is known, every word pushed in the block since the call before. The
+address of a local that was stored, pushed or in a register at a call stays
+handed on: at that call, at every later one and at every write through an
+unknown pointer, the words from the lowest such address up to the saved `bp`
+are no longer trusted. That a callee stays inside the object it was given is an
+assumption, which the `// assumes:` line states.
+
+Where the model does not fit a function (`sp` differs between paths that join,
+or a return turns into a computed transfer), all its calls are opaque.
+
+### What callees do to the stack
+
+A function's graph records, as `x86-16 callee stack:` warnings, what each
+direct callee (near, or far inside the image) does to the stack, judged from
+the callee's own code, with the calls that code makes judged the same way to a
+bounded depth.
+
+- Its return-address bytes and the bytes `ret N` or `retf N` pops, where all
+  its returns agree: `proven` where the stack walk finds `sp` at its entry
+  value and the return address unwritten at each, there is no other way out
+  and every call is decided by a proven callee, and `bp`, `si`, `di`, `ds` and
+  `ss` are each known to be given back or changed, `returns-agree` otherwise. A
+  recursive function, and one whose calls reach beyond the depth, is not
+  proven.
+- The registers among those five that the callee changes (`changes=`), and
+  whether it uses `bp` before it sets it (`uses-frame`).
+- Returns that disagree or end otherwise are `contradicts=` with the reason.
+- The compiler runtime's stack probe, near or far, recognised by its
+  instructions: `sp` ends `ax` lower. Its failure path is not looked at.
+- A callee that starts with a direct jump, or is a relocated far jump stored
+  in data, answers as the target, which is recorded (`slot=`). The jump is
+  read from the image, so one a loader or overlay manager rewrites is not
+  accounted for, and a callee read through a jump in data is never `proven`.
+  A jump in data still to be filled in is
+  `unknown=runtime-slot`.
+- Anything else is `unknown=` with the reason.
 
 ## References
 

@@ -251,6 +251,7 @@ pub mod wasm_sweep;
 // The principal rules and the operator override compile everywhere; the
 // checks themselves are Windows only.
 pub mod windows_path_trust;
+pub mod x86_16_calls;
 pub mod x86_32_abi;
 pub mod xbe;
 pub mod xdvdfs;

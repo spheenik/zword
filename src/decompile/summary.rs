@@ -109,6 +109,10 @@ pub struct FunctionSummary {
     /// another place there (`x86_16_params`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub loaded_segment_access: Option<u64>,
+    /// The function is 16-bit x86 (`x86_16_params`), with a convention or
+    /// without one.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub x86_16: bool,
 }
 
 impl FunctionSummary {
@@ -826,6 +830,7 @@ pub fn summarize(
         unshown_dx: None,
         unproven_return: None,
         loaded_segment_access: None,
+        x86_16: false,
     }
 }
 

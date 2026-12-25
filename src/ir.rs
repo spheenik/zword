@@ -30,10 +30,15 @@ pub(crate) use aarch64_system_ir::TINDEX;
 #[path = "arm32_ir.rs"]
 mod arm32_ir;
 mod mips_delay;
+#[path = "x86_16_frames.rs"]
+mod x86_16_frames;
 #[path = "x86_16_ir.rs"]
 mod x86_16_ir;
 #[path = "x86_16_stack.rs"]
 mod x86_16_stack;
+pub(crate) use x86_16_frames::{
+    header_conventions as x86_16_header_conventions, own_stack as x86_16_own_stack,
+};
 pub(crate) use x86_16_stack::{StackEvidence, evidence as x86_16_stack_evidence};
 #[path = "x86_32_ir.rs"]
 mod x86_32_ir;
@@ -1188,13 +1193,35 @@ impl RegisterSlice {
 pub(crate) const X86_16_ROOT_PREFIX: &str = "x86_16_";
 pub(crate) const X86_16_STACK_POINTER: &str = "x86_16_sp";
 
+/// The registers the custom preserves that a callee's code may be seen to
+/// change. Bit `i` of a set of changes stands for the `i`th.
+pub(crate) const X86_16_CHANGEABLE: [&str; 5] = [
+    "x86_16_bp",
+    "x86_16_si",
+    "x86_16_di",
+    "x86_16_ds",
+    "x86_16_ss",
+];
+
 /// Whether a call of 16-bit x86 leaves `root` as it was, by the compilers'
 /// custom ([`CallConvention::X86_16`]).
 fn x86_16_preserves(root: &str) -> bool {
     matches!(
         root,
-        X86_16_STACK_POINTER | "x86_16_bp" | "x86_16_si" | "x86_16_di" | "x86_16_ds"
+        X86_16_STACK_POINTER
+            | "x86_16_bp"
+            | "x86_16_si"
+            | "x86_16_di"
+            | "x86_16_ds"
+            | "x86_16_ss"
+            | "x86_16_cs"
     )
+}
+
+/// Whether an effect is one added after a modelled x86 call to move the
+/// stack pointer to where the call returns with it.
+pub(crate) fn is_call_stack_adjustment(effect: &Effect) -> bool {
+    crate::x86_32_abi::is_stack_adjustment(effect) || x86_16_frames::is_stack_adjustment(effect)
 }
 
 /// The name a register root is printed under.
@@ -1937,22 +1964,84 @@ pub enum CallConvention {
     /// A2-A6 and the stack pointer preserved, D0, D1, A0, A1 and the
     /// condition codes not.
     M68kGcc,
-    /// 16-bit x86 in NE and DOS MZ programs (profile bit 89), as the
-    /// function's own returns show it: arguments on the stack in 2-byte slots
-    /// above the return address, a result in AX. BP, SI, DI and DS are
-    /// preserved by the custom of Microsoft and Borland C, which is no proof
-    /// about any function: a save is hidden only where the body restores the
-    /// register, and no call carries this convention.
+    /// 16-bit x86 in NE and DOS MZ programs (profile bit 89): arguments on
+    /// the stack in 2-byte slots above the return address, a result in AX.
+    /// BP, SI, DI, DS, SS and CS are preserved by the custom of Microsoft and
+    /// Borland C, which is no proof about any function: a save is hidden only
+    /// where the body restores the register.
     #[serde(rename = "x86_16")]
     X86_16(X86_16Call),
 }
 
-/// What [`CallConvention::X86_16`] records of one function.
+/// By the variant alone: what some of them record does not derive `Hash`.
+impl std::hash::Hash for CallConvention {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        std::mem::discriminant(self).hash(state);
+    }
+}
+
+/// What [`CallConvention::X86_16`] records of one function, or of one call.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 pub struct X86_16Call {
     /// The bytes of the return address: two after `ret` (near), four after
     /// `retf` (far).
     pub return_address_bytes: u8,
+    /// The call this is on; a function's own convention has none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub site: Option<X86_16Site>,
+}
+
+/// One modelled 16-bit x86 call.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+pub struct X86_16Site {
+    /// The bytes the call instruction pushes: two near, four far.
+    pub call_bytes: u8,
+    /// The bytes the callee's returns remove beyond the return address.
+    pub callee_pops: u16,
+    /// The bytes the caller removes right after the call, if it does.
+    pub caller_removes: Option<u16>,
+    /// The callee is the compiler runtime's stack probe.
+    pub probe: bool,
+    /// For the probe, the bytes it allocates, where `ax` is a constant.
+    pub allocates: Option<u16>,
+    /// What fixed all this.
+    pub basis: I386Basis,
+    /// The registers of [`X86_16_CHANGEABLE`] the callee's code changes.
+    pub changes: u8,
+    /// The callee reads or writes through the `bp` it is called with.
+    pub uses_frame: bool,
+}
+
+impl X86_16Call {
+    /// How far `sp` is from where it was before the call instruction, once
+    /// the callee has returned: the return address beyond what the call
+    /// pushed (the `cs` of `push cs; call near` to `retf`) and what the
+    /// callee removes. The stack probe lowers it by `ax` besides.
+    pub(crate) fn sp_change(self) -> i16 {
+        self.site.map_or(0, |site| {
+            (i16::from(self.return_address_bytes) - i16::from(site.call_bytes))
+                .wrapping_add(site.callee_pops as i16)
+        })
+    }
+
+    /// [`CallConvention::preserves_register`].
+    pub(crate) fn preserves(self, root: &str) -> bool {
+        match self.site {
+            // The probe's code says what it changes.
+            Some(site) if site.probe => {
+                !(matches!(root, "x86_16_bx" | "x86_16_cx")
+                    || root == "x86_16_dx" && self.return_address_bytes == 4)
+            }
+            site => {
+                let changes = site.map_or(0, |site| site.changes);
+                x86_16_preserves(root)
+                    && !X86_16_CHANGEABLE
+                        .iter()
+                        .enumerate()
+                        .any(|(bit, &changed)| changes & (1 << bit) != 0 && root == changed)
+            }
+        }
+    }
 }
 
 impl CallConvention {
@@ -2140,7 +2229,7 @@ impl CallConvention {
 
     pub(crate) fn preserves_register(self, root: &str) -> bool {
         match self {
-            Self::X86_16(_) => x86_16_preserves(root),
+            Self::X86_16(call) => call.preserves(root),
             Self::M68kGcc => matches!(
                 root,
                 "m68k_sp"
@@ -2411,6 +2500,9 @@ impl CallConvention {
     /// reload either. This is part of the assumed convention, like the
     /// callee-saved registers.
     pub(crate) fn preserves_segment_base(self, segment: &str) -> bool {
+        if let Self::X86_16(call) = self {
+            return call.preserves(&[X86_16_ROOT_PREFIX, segment].concat());
+        }
         // 32-bit Windows keeps the thread environment block in FS.
         matches!(self, Self::SysvAmd64 | Self::MicrosoftX64) && matches!(segment, "fs" | "gs")
             || matches!(self, Self::I386(_)) && segment == "fs"
@@ -5002,7 +5094,6 @@ fn lift_function_with_layers(
     let mut exact_count = 0;
     let mut partial_count = 0;
     let mut opaque_count = 0;
-    let mut returns_16 = x86_16_ir::OwnReturns::default();
     let track_coverage = schema_version >= X86_CORE_IR_SCHEMA_VERSION
         && graph.architecture == "x86_64"
         || schema_version >= MIPS_I_IR_SCHEMA_VERSION
@@ -5047,8 +5138,12 @@ fn lift_function_with_layers(
         && graph.architecture == "mipsel"
         && matches!(graph.format.as_str(), "elf" | "ps-x-exe"))
     .then(|| mips_delay::decoded_graph(graph));
-    let mut blocks: Vec<IrBlock> = graph
-        .blocks
+    // 16-bit x86 with frames is lifted and judged as a whole.
+    let framed = (x86_16_frames && x86_16_frames::applies(graph)).then(|| {
+        x86_16_frames::judge(graph, &crate::x86_16_calls::callee_summaries(graph)).apply()
+    });
+    let other_blocks: &[_] = if framed.is_some() { &[] } else { &graph.blocks };
+    let mut blocks: Vec<IrBlock> = other_blocks
         .iter()
         .map(|block| {
             let mut mips = mips_image
@@ -5197,8 +5292,8 @@ fn lift_function_with_layers(
                         x86_16_ir::lift_record(
                             record,
                             schema_version,
-                            x86_16_frames,
-                            &mut returns_16,
+                            false,
+                            &mut Default::default(),
                         )
                     } else if graph.architecture == "i386"
                         && matches!(graph.format.as_str(), "elf" | "pe" | crate::xbe::FORMAT)
@@ -5311,41 +5406,20 @@ fn lift_function_with_layers(
             }
         })
         .collect();
-    if x86_16_frames {
-        // A return `sp` is not back at its entry value at, or whose return
-        // address was replaced, is a computed transfer: unresolved, and no
-        // evidence of the return address.
-        let evidence = x86_16_stack::evidence(&blocks, graph.entry, &|at| returns_16.is_far(at));
-        let computed = evidence.computed;
-        for instruction in blocks.iter_mut().flat_map(|block| &mut block.instructions) {
-            if evidence.same_ds.contains(&instruction.address) {
-                let changed = x86_16_segment_loaded("ds");
-                instruction.effects.retain(|effect| {
-                    !matches!(effect, Effect::BoundedOpaque { reason, .. } if reason == changed)
-                });
-            }
-            for &(at, segment) in &evidence.defaults {
-                if at == instruction.address {
-                    x86_16_stack::name_segment(&mut instruction.effects, segment);
-                }
-            }
-            let Some(&(_, reason)) = computed.iter().find(|&&(at, _)| at == instruction.address)
-            else {
-                continue;
-            };
-            match instruction.status {
-                LiftStatus::Exact => exact_count -= 1,
-                LiftStatus::Partial => partial_count -= 1,
-                LiftStatus::Opaque => opaque_count -= 1,
-            }
-            opaque_count += 1;
-            instruction.status = LiftStatus::Opaque;
-            instruction.effects = vec![Effect::Opaque {
-                reason: reason.to_owned(),
-            }];
-        }
-        let returns: Vec<u64> = computed.iter().map(|&(at, _)| at).collect();
-        returns_16.forget(&returns);
+    let mut x86_16_call = None;
+    if let Some((lifted, call)) = framed {
+        let count = |status| {
+            lifted
+                .iter()
+                .flat_map(|block| &block.instructions)
+                .filter(|i| i.status == status)
+                .count()
+        };
+        exact_count = count(LiftStatus::Exact);
+        partial_count = count(LiftStatus::Partial);
+        opaque_count = count(LiftStatus::Opaque);
+        blocks = lifted;
+        x86_16_call = call;
     }
     if schema_version >= I386_ABI_IR_SCHEMA_VERSION && graph.architecture == "i386" {
         // Calls to frame helpers become exact composed effects.
@@ -5370,7 +5444,7 @@ fn lift_function_with_layers(
         exact_count,
         partial_count,
         opaque_count,
-        x86_16_call: returns_16.call().filter(|_| x86_16_frames),
+        x86_16_call,
         lift_coverage: coverage
             .into_iter()
             .map(
@@ -5383,6 +5457,11 @@ fn lift_function_with_layers(
             )
             .collect(),
     }
+}
+
+/// The effects of one 16-bit x86 instruction, lifted with frames.
+pub(crate) fn x86_16_effects(record: &InstructionRecord) -> Vec<Effect> {
+    x86_16_ir::lift_record(record, 0, true, &mut Default::default()).effects
 }
 
 /// The decoder's mnemonic for a recorded x86-64 instruction.

@@ -515,6 +515,7 @@ pub(crate) fn issue_reason(kind: IssueKind) -> &'static str {
         IssueKind::MalformedEffect => "effect violates the IR schema",
         IssueKind::InferredCallAbi => "call results assume the inferred convention",
         IssueKind::UnprovenI386Stack => "i386 callee stack depth unproven at return",
+        IssueKind::UnprovenX86_16Stack => "16-bit x86 callee stack depth unproven at return",
         IssueKind::UnresolvedCallAbi => "call convention is unresolved",
         IssueKind::UnresolvedContinuation => "block continuation is unresolved",
         IssueKind::UnsupportedCondition => "condition code is not supported",

@@ -2553,6 +2553,11 @@ pub(crate) enum AnalysisProfile {
     /// caller cleanup from a conditional plain return and bound nested
     /// return inference.
     I386CallerCleanup,
+    /// One-function commands on 16-bit x86 (`ne`, `mz`), and sweep plans
+    /// whose semantic key has bit 89: the graphs of `PreXbeKernelImports`
+    /// with callee stack evidence (`crate::x86_16_calls::annotate`). `Current`
+    /// on every other image.
+    X86_16Calls,
 }
 
 impl AnalysisProfile {
@@ -2596,6 +2601,7 @@ impl AnalysisProfile {
                 | Self::PreAuthSlots
                 | Self::PreBranchProofs
                 | Self::PreDylinkerTables
+                | Self::X86_16Calls
                 | Self::Current
         )
     }
@@ -2638,6 +2644,7 @@ impl AnalysisProfile {
             | Self::PreAuthSlots
             | Self::PreBranchProofs
             | Self::PreDylinkerTables
+            | Self::X86_16Calls
             | Self::PrePeDispatchReentry => Self::Current,
             other => other,
         }
@@ -3127,6 +3134,12 @@ fn analyze_whole_function(
     profile: AnalysisProfile,
     inferred_arm_mode: Option<ArmMode>,
 ) -> Result<FunctionGraph> {
+    // `X86_16Calls` is `Current` off 16-bit x86, before any rule for those
+    // images.
+    let profile = match profile {
+        AnalysisProfile::X86_16Calls if !image.is_segmented_x86_16() => AnalysisProfile::Current,
+        profile => profile,
+    };
     // Only `Current` itself reads the ELF x86-64 tables no guard bounds
     // (sweeps from v191, one-function commands). Sweep v186 arrives as
     // `PreUnguardedTables`, every other profile that is `Current` here as
@@ -3386,6 +3399,17 @@ fn analyze_whole_function(
             entry,
             limits,
             AnalysisProfile::I386CallerCleanup,
+            inferred_arm_mode,
+        );
+    }
+    // 16-bit x86 one-function commands record what each direct callee does
+    // to the stack.
+    if matches!(profile, AnalysisProfile::Current) && image.is_segmented_x86_16() {
+        return analyze_whole_function(
+            image,
+            entry,
+            limits,
+            AnalysisProfile::X86_16Calls,
             inferred_arm_mode,
         );
     }
@@ -3705,6 +3729,26 @@ fn analyze_function_as(
             darwin_syscalls,
         )?;
         crate::x86_32_abi::annotate(image, &mut graph, profile);
+        return Ok(graph);
+    }
+    if matches!(profile, AnalysisProfile::X86_16Calls) {
+        let mut graph = analyze_function_as(
+            image,
+            entry,
+            limits,
+            AnalysisProfile::PreXbeKernelImports,
+            inferred_arm_mode,
+            pe_handler_kinds,
+            prove_fh4_rethrows,
+            unwind_in_code,
+            noreturn_closure,
+            arm32_elf_core,
+            unoptimized_dispatch,
+            linux_syscalls,
+            macho_unwind_rows,
+            darwin_syscalls,
+        )?;
+        crate::x86_16_calls::annotate(image, &mut graph);
         return Ok(graph);
     }
     let profile = match profile {

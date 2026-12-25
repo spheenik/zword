@@ -1359,7 +1359,7 @@ pub struct StoredReads {
     binary_id: String,
     snapshot: Option<OwnedSnapshot>,
     image: OnceLock<Option<Box<Image>>>,
-    bodies: Mutex<HashMap<(u64, Discriminant<CallConvention>), Option<BodyReads>>>,
+    bodies: Mutex<HashMap<(u64, CallConvention), Option<BodyReads>>>,
     /// Callee signatures (the callee-types layer), by entry and profile,
     /// apart for each analyzer they were read under
     /// ([`signature_partition`]).
@@ -1380,7 +1380,7 @@ pub struct StoredReads {
     second: Mutex<HashMap<u64, Option<Arc<SecondResult>>>>,
     /// Closed bodies (the valid-C layer, `analyze_closed`), by entry and
     /// convention and the PE x64 zeroing rule used by the querying plan.
-    closed: Mutex<HashMap<(u64, Discriminant<CallConvention>, bool), Option<CachedBody>>>,
+    closed: Mutex<HashMap<(u64, CallConvention, bool), Option<CachedBody>>>,
     /// The same answers where a caller may hand the result on (the
     /// source-structure layer), by entry.
     unread_handed_on: Mutex<HashMap<u64, Option<Arc<UnreadResult>>>>,
@@ -1579,7 +1579,7 @@ impl StoredReads {
     /// once per process: both lifts of a Thumb body that holds a word of
     /// the coprocessor space ([`BodyReads::thumb_coprocessors`]).
     fn cached_body(&self, entry: u64, convention: CallConvention) -> Option<BodyReads> {
-        let key = (entry, std::mem::discriminant(&convention));
+        let key = (entry, convention);
         if let Some(known) = self
             .bodies
             .lock()
@@ -2337,7 +2337,7 @@ impl StoredReads {
         {
             return None;
         }
-        let key = (entry, std::mem::discriminant(&convention), pe_zeroed);
+        let key = (entry, convention, pe_zeroed);
         if let Some(known) = self
             .closed
             .lock()

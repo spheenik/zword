@@ -47,8 +47,10 @@ pub(super) fn lift_record(
         returns.add(
             record.address,
             match instruction.code() {
-                Code::Retnw | Code::Retnw_imm16 => Some(2),
-                Code::Retfw | Code::Retfw_imm16 => Some(4),
+                Code::Retnw => Some((2, 0)),
+                Code::Retnw_imm16 => Some((2, instruction.immediate16())),
+                Code::Retfw => Some((4, 0)),
+                Code::Retfw_imm16 => Some((4, instruction.immediate16())),
                 _ => None,
             },
         );
@@ -67,18 +69,21 @@ pub(super) fn lift_record(
 /// What the returns of one function say of its return address.
 #[derive(Default)]
 pub(super) struct OwnReturns {
-    /// Each return with its return-address bytes, `None` for an `iret`.
-    returns: Vec<(u64, Option<u8>)>,
+    /// Each return with its return-address bytes and the bytes it pops
+    /// besides them, `None` for an `iret`.
+    returns: Vec<(u64, Option<(u8, u16)>)>,
 }
 
 impl OwnReturns {
-    fn add(&mut self, address: u64, bytes: Option<u8>) {
+    fn add(&mut self, address: u64, bytes: Option<(u8, u16)>) {
         self.returns.push((address, bytes));
     }
 
     /// Whether the return at `address` is `retf`.
     pub(super) fn is_far(&self, address: u64) -> bool {
-        self.returns.contains(&(address, Some(4)))
+        self.returns
+            .iter()
+            .any(|&(at, bytes)| at == address && matches!(bytes, Some((4, _))))
     }
 
     /// The instructions at `addresses` are not returns after all.
@@ -87,15 +92,37 @@ impl OwnReturns {
             .retain(|(address, _)| !addresses.contains(address));
     }
 
+    /// The return-address bytes every return takes, or why there is no
+    /// such number.
+    fn return_address_bytes(&self) -> Result<u8, &'static str> {
+        let &(_, first) = self.returns.first().ok_or("no-return")?;
+        let (first, _) = first.ok_or("iret")?;
+        for &(_, bytes) in &self.returns {
+            if bytes.ok_or("iret")?.0 != first {
+                return Err("mixed-returns");
+            }
+        }
+        Ok(first)
+    }
+
+    /// The return-address bytes and the popped bytes every return agrees on,
+    /// or why they do not.
+    pub(super) fn agreed(&self) -> Result<(u8, u16), &'static str> {
+        let bytes = self.return_address_bytes()?;
+        let mut pops = self.returns.iter().filter_map(|&(_, bytes)| Some(bytes?.1));
+        let first = pops.next().ok_or("no-return")?;
+        if pops.any(|pops| pops != first) {
+            return Err("pops-differ");
+        }
+        Ok((bytes, first))
+    }
+
     /// `None` without a return, once two disagree, or with an `iret`.
     pub(super) fn call(&self) -> Option<X86_16Call> {
-        let return_address_bytes = self.returns.first()?.1?;
-        self.returns
-            .iter()
-            .all(|&(_, bytes)| bytes == Some(return_address_bytes))
-            .then_some(X86_16Call {
-                return_address_bytes,
-            })
+        Some(X86_16Call {
+            return_address_bytes: self.return_address_bytes().ok()?,
+            site: None,
+        })
     }
 }
 
@@ -244,6 +271,22 @@ fn lift(
         }
         FlowControl::IndirectCall if instruction.code() == Code::Call_rm16 => {
             let Some(value) = operands.value(0, 16) else {
+                return unsupported("call target operand is not modeled for 16-bit x86");
+            };
+            return (
+                LiftStatus::Partial,
+                vec![
+                    Effect::Call {
+                        target: ControlTarget::Indirect { value },
+                    },
+                    Effect::Opaque {
+                        reason: "16-bit call stack and ABI effects are not modeled".to_owned(),
+                    },
+                ],
+            );
+        }
+        FlowControl::IndirectCall if roots.frames && instruction.code() == Code::Call_m1616 => {
+            let Some(value) = operands.value(0, 32) else {
                 return unsupported("call target operand is not modeled for 16-bit x86");
             };
             return (
@@ -1056,7 +1099,7 @@ mod tests {
         let call = |widths: &[Option<u8>]| {
             let mut returns = OwnReturns::default();
             for &width in widths {
-                returns.add(0, width);
+                returns.add(0, width.map(|width| (width, 0)));
             }
             returns.call().map(|call| call.return_address_bytes)
         };

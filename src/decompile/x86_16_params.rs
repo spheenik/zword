@@ -22,6 +22,7 @@ pub(super) fn infer(ir: &FunctionIr, graph_partial: bool, summary: &mut Function
         .x86_16_call
         .is_some_and(|call| call.return_address_bytes == 4);
     let evidence = x86_16_stack_evidence(&ir.blocks, ir.entry, &|_| far);
+    summary.x86_16 = true;
     summary.unproven_return = evidence.unproven.first().copied();
     summary.unshown_dx = evidence.unread_dx;
     summary.loaded_segment_access = evidence.loaded_access;
@@ -108,6 +109,16 @@ mod tests {
     use crate::decompile::DecompilationStatus;
     use crate::decompile::hir::IssueKind;
     use crate::decompile::{pipeline, profile};
+
+    #[test]
+    fn a_modelled_call_says_what_it_rests_on() {
+        // push ax; call bx; pop cx; mov cx, 0; ret
+        let text = text(&["50", "ffd3", "59", "b90000", "c3"], profile::current());
+        assert!(
+            text.contains("x86_16 1 (caller cleanup 1) at 1 call with inferred arguments"),
+            "{text}"
+        );
+    }
 
     /// The text of the function whose one block has `code`, under `request`.
     fn text(code: &[&str], request: &'static profile::SemanticProfile) -> String {
@@ -534,6 +545,7 @@ void sub_10000000(/* unknown arguments */) {
             profile::current(),
         );
         assert_unknown(&output, "a stack address is used with another segment");
+        assert!(output.contains("= (uint16_t)&local_2;"), "{output}");
         // mov bx, [bp+4]; mov ax, [bx+4]
         let output = text(
             &["55", "8bec", "8b5e04", "8b4704", "5d", "c3"],
@@ -994,5 +1006,61 @@ void sub_10000000() {
         let (_, output) = checked(&[(&["8e1f", "8cd8", "c3"], &[])]);
         let load = output.find("= *(uint16_t*)bx;").expect(&output);
         assert!(load < output.find("__opaque").expect(&output), "{output}");
+    }
+
+    #[test]
+    fn a_changed_parameter_keeps_its_name() {
+        // push bp; mov bp, sp; L: mov ax, [bp+4]; dec word [bp+4]; or ax, ax;
+        // jne L; pop bp; ret
+        let output = flow(
+            &[
+                (&["55", "8bec"], &[1]),
+                (&["8b4604", "ff4e04", "0bc0", "75f6"], &[1, 2]),
+                (&["5d", "c3"], &[]),
+            ],
+            profile::current(),
+        );
+        assert!(
+            output.contains("stack_2 = (uint16_t)(stack_2 - 1);"),
+            "{output}"
+        );
+        assert!(!output.contains("sp + "), "{output}");
+        // mov byte [bp+4], 1; mov byte [bp+5], 1
+        for (store, written) in [
+            ("c6460401", "*(uint8_t*)&stack_2 = 1;"),
+            ("c6460501", "*(uint8_t*)((uint8_t*)&stack_2 + 1) = 1;"),
+        ] {
+            let output = text(
+                &["55", "8bec", store, "8b4604", "5d", "c3"],
+                profile::current(),
+            );
+            assert!(output.contains(written), "{output}");
+            assert!(!output.contains("sp + "), "{output}");
+        }
+        // lea bx, [bp+4]; mov ax, ss:[bx]; mov word ss:[bx], 1
+        let output = text(
+            &["55", "8bec", "8d5e04", "368b07", "36c7070100", "5d", "c3"],
+            profile::current(),
+        );
+        assert!(output.contains("ss_base + (uint16_t)&stack_2;"), "{output}");
+        assert!(!output.contains("sp + "), "{output}");
+    }
+
+    #[test]
+    fn an_unknown_parameter_list_leaves_the_function_partial() {
+        // mul bx; ret
+        let result = decompiled(
+            &[(&["f7e3", "c3"], &[])],
+            AnalysisStatus::Complete,
+            profile::current(),
+        );
+        assert!(
+            result
+                .unknowns
+                .iter()
+                .any(|unknown| unknown.reason == "some arguments are not known"),
+            "{:?}",
+            result.unknowns
+        );
     }
 }

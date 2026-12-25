@@ -7804,6 +7804,14 @@ impl SweepRunner {
             Some(ARM32_ELF_CORE_SWEEP_PROFILE) if !arm32_apcs_key(manifest.profile.as_ref()) => {
                 AnalysisProfile::PreArm32ApcsFrames
             }
+            // A 16-bit x86 plan with semantic bit 89, which only the keys of
+            // such snapshots carry: graphs with callee stack evidence. One
+            // without it falls below and keeps the graphs it was planned with.
+            Some(SWEEP_PROFILE)
+                if semantic_profile_of(manifest.profile.as_ref()).has_x86_16_frames() =>
+            {
+                AnalysisProfile::X86_16Calls
+            }
             // Earlier Mach-O arm64 profiles stay below, with the analyzer
             // that decodes cleanup-only landing pads.
             Some(
@@ -9657,7 +9665,10 @@ fn analyze_candidate(
 fn analyzes_alike(image: &Image, a: AnalysisProfile, b: AnalysisProfile) -> bool {
     let current = |profile| match profile {
         AnalysisProfile::Current => !crate::analysis::current_adds_rules(image),
-        AnalysisProfile::PrePeUnwindInCode | AnalysisProfile::PreXbeKernelImports => true,
+        AnalysisProfile::PrePeUnwindInCode
+        | AnalysisProfile::PreXbeKernelImports
+        // Its graphs add only callee evidence, and only to 16-bit x86.
+        | AnalysisProfile::X86_16Calls => true,
         _ => false,
     };
     let format = image.info.format.as_str();
@@ -16932,6 +16943,61 @@ user-definitions
         assert_eq!(fresh.callee_sources, earlier.callee_sources);
         assert!(semantic_profile_of(Some(&fresh)).has_x86_16_frames());
         assert!(expression_keys(&profile(name)).any(|key| key == fresh));
+        Ok(())
+    }
+
+    /// The plans of a DOS program with bit 89 analyze with callee stack
+    /// evidence, as one-function commands do; one without it does not.
+    #[test]
+    fn bit_89_selects_the_sixteen_bit_callee_analysis() -> Result<()> {
+        // call near +1; ret; ret 2
+        let program = crate::mz::tests::program(&[0xe8, 1, 0, 0xc3, 0xc2, 2, 0], &[], (0, 0));
+        let fixture = Fixture::build_with_bytes(&program);
+        let (root, binary) = (&fixture.root, &fixture.binary_id);
+        let analysis_profile = |sweep: SweepProgress| -> Result<AnalysisProfile> {
+            Ok(SweepRunner::open(root, binary, &sweep.sweep_id)?
+                .context
+                .analysis_profile)
+        };
+        let fresh = analysis_profile(fixture.prepare())?;
+        assert!(matches!(fresh, AnalysisProfile::X86_16Calls));
+        let earlier = analysis_profile(fixture.prepare_profile(SWEEP_PROFILE))?;
+        assert!(matches!(earlier, AnalysisProfile::PreXbeKernelImports));
+
+        // The graph a row of the plan stored is the one-function graph.
+        let plan = fixture.prepare();
+        assert_eq!(run_sweep_slice(root, binary, &plan.sweep_id, 8)?.pending, 0);
+        let row = read_sweep_page(root, binary, &plan.sweep_id, 0, 8)?
+            .entries
+            .into_iter()
+            .find(|entry| entry.candidate.address == 0x1000_0000)
+            .and_then(|entry| entry.result)
+            .context("missing entry")?;
+        let limits = SweepRunner::open(root, binary, &plan.sweep_id)?
+            .context
+            .function_limits;
+        let (stored, _) = crate::store::load_function_graph(
+            root,
+            binary,
+            row.address,
+            row.graph_artifact_id.as_deref(),
+            limits.max_instructions,
+            limits.max_blocks,
+        )?;
+        let image = crate::mz::tests::open(&program)?;
+        let single = crate::analysis::analyze_function_with_profile(
+            &image,
+            row.address,
+            limits,
+            AnalysisProfile::Current,
+            None,
+        )?;
+        assert_eq!(
+            serde_json::to_value(&stored.blocks)?,
+            serde_json::to_value(&single.blocks)?
+        );
+        assert_eq!(stored.warnings, single.warnings);
+        assert_eq!(crate::x86_16_calls::callee_summaries(&stored).len(), 1);
         Ok(())
     }
 

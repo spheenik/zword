@@ -23,7 +23,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use super::{
-    BinaryOp, ControlTarget, Effect, EffectiveAddress, IrBlock, Location, RegisterSlice, Value,
+    BinaryOp, CallConvention, ControlTarget, Effect, EffectiveAddress, IrBlock, Location,
+    RegisterSlice, Value, X86_16Call, X86_16Site,
 };
 
 /// What [`evidence`] found.
@@ -57,6 +58,19 @@ pub(crate) struct StackEvidence {
     /// A return that a value written to `dx` reaches and nothing reads, if
     /// there is one.
     pub unread_dx: Option<u64>,
+    /// Two paths join with `sp` at different exact offsets.
+    pub conflict: bool,
+    /// The registers of [`X86_16_CHANGEABLE`] that some return is reached
+    /// with another value in.
+    pub changes: u8,
+    /// At some return one of them may or may not have its entry value.
+    pub unsure: bool,
+    /// The `bp` the function was entered with is used for more than saving
+    /// it.
+    pub uses_frame: bool,
+    /// The instructions not lifted that are reached while `bp` is as
+    /// entered: they may use it too.
+    pub opaque_with_frame: Vec<u64>,
 }
 
 const ROOTS: [&str; 12] = [
@@ -74,6 +88,8 @@ const ROOTS: [&str; 12] = [
     "x86_16_cs",
 ];
 const AX: usize = 0;
+const SI: usize = 6;
+const DI: usize = 7;
 const DX: usize = 2;
 const SP: usize = 4;
 const BP: usize = 5;
@@ -97,7 +113,21 @@ enum Original {
     Bp,
     /// The selector `ds` holds at entry.
     Ds,
+    /// `si` and `di` as entered.
+    Si,
+    Di,
 }
+
+/// The registers of [`X86_16_CHANGEABLE`] that are told apart from their
+/// entry value, each by its bit there and its index in [`ROOTS`]. `ss` is
+/// changed once it is written.
+const KEPT: [(u8, usize, Original); 4] = [
+    (0, BP, Original::Bp),
+    (1, SI, Original::Si),
+    (2, DI, Original::Di),
+    (3, DS, Original::Ds),
+];
+const SS_CHANGED: u8 = 1 << 4;
 
 /// What a register or a stack word holds, as far as the stack is concerned.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -128,7 +158,9 @@ impl Held {
     fn plain(self) -> Self {
         match self {
             Self::Original(Original::ReturnLow | Original::ReturnHigh) => Self::Reloaded,
-            Self::Original(Original::Dx | Original::Bp | Original::Ds) => Self::Other,
+            Self::Original(
+                Original::Dx | Original::Bp | Original::Ds | Original::Si | Original::Di,
+            ) => Self::Other,
             other => other,
         }
     }
@@ -249,6 +281,14 @@ struct State {
     loaded: [bool; 2],
     /// The instructions whose write to `dx` is the last one here.
     dx: BTreeSet<u64>,
+    /// Whether an address from which the parameters and the return address
+    /// can be reached has been stored or handed to a callee.
+    escaped: bool,
+    /// The lowest address below the saved `bp` that has been stored or handed
+    /// on: the words from there up to it may be written through it.
+    exposed: Option<i16>,
+    /// The slots pushed in this block since its last call.
+    pushed: BTreeSet<i16>,
 }
 
 impl State {
@@ -261,6 +301,8 @@ impl State {
         registers[DX] = Held::Original(Original::Dx);
         registers[BP] = Held::Original(Original::Bp);
         registers[DS] = Held::Original(Original::Ds);
+        registers[SI] = Held::Original(Original::Si);
+        registers[DI] = Held::Original(Original::Di);
         Self {
             registers,
             slots: BTreeMap::from([
@@ -270,7 +312,152 @@ impl State {
             overwritten: false,
             loaded: [false; 2],
             dx: BTreeSet::new(),
+            escaped: false,
+            exposed: None,
+            pushed: BTreeSet::new(),
         }
+    }
+
+    /// Where the function saved the `bp` it was entered with, else the
+    /// entry `sp`: an address from here up reaches more than one local.
+    fn frame(&self) -> i16 {
+        self.slots
+            .iter()
+            .filter(|&(&at, &held)| at < 0 && held == Held::Original(Original::Bp))
+            .map(|(&at, _)| at)
+            .max()
+            .unwrap_or(0)
+    }
+
+    fn expose(&mut self, at: i16) {
+        self.exposed = Some(self.exposed.map_or(at, |lowest| lowest.min(at)));
+    }
+
+    /// `held` leaves the registers: it is stored or handed on. A stack
+    /// address below the frame exposes the words above it; one from the
+    /// frame up is not followed.
+    fn hand_on(&mut self, held: Held, found: &mut Findings) {
+        match held {
+            Held::Stack {
+                at,
+                relative: false,
+            } if at < self.frame() => self.expose(at),
+            Held::Stack {
+                relative: false, ..
+            }
+            | Held::Derived => {
+                found.unknown("a stack address escapes");
+                self.escaped |= held.reaches_parameters();
+            }
+            _ => {}
+        }
+    }
+
+    /// What is written through an exposed address is not known.
+    fn forget_exposed(&mut self) {
+        if let Some(lowest) = self.exposed {
+            let exposed = lowest..self.frame();
+            self.slots.retain(|at, _| !exposed.contains(at));
+        }
+    }
+
+    /// The return of a modelled call: `sp` moves, the words below it are
+    /// gone, those the callee may take as arguments or reach through an
+    /// address it was given are its to change, and what the convention does
+    /// not preserve is gone.
+    fn modelled_call(&mut self, call: X86_16Call, site: X86_16Site, found: &mut Findings) {
+        // An address in a register or in a word still pushed may be an
+        // argument.
+        if !site.probe {
+            for index in 0..ROOTS.len() {
+                if !matches!(index, SP | BP) {
+                    self.hand_on(self.registers[index], found);
+                }
+            }
+            if let Held::Stack {
+                at: top @ ..0,
+                relative: false,
+            } = self.registers[SP]
+            {
+                let pushed: Vec<Held> = self.slots.range(top..0).map(|(_, &held)| held).collect();
+                for held in pushed {
+                    self.hand_on(held, found);
+                }
+            }
+        }
+        if site.uses_frame {
+            found.unknown("a callee uses the frame of its caller");
+            found.uses_frame |= self.registers[BP] == Held::Original(Original::Bp);
+            self.hand_on(self.registers[BP], found);
+        }
+        self.overwritten |= self.escaped;
+        let exact = |held| match held {
+            Held::Stack {
+                at,
+                relative: false,
+            } => Some(at),
+            _ => None,
+        };
+        let before = self.registers[SP];
+        let change = call.sp_change();
+        let after = match (site.probe, site.allocates) {
+            (true, None) => Held::PAST,
+            _ if before == Held::Lost => Held::PAST,
+            (_, allocates) => before.offset(change.wrapping_sub(allocates.unwrap_or(0) as i16)),
+        };
+        // The return address pushed, or the arguments removed, lie in what
+        // the caller owns.
+        if exact(before).max(exact(after)) > Some(0) {
+            found.unknown("a call is made with sp above its entry value");
+            self.overwritten = true;
+        }
+        // What the callee removes is below `after`.
+        if !site.probe {
+            self.forget_exposed();
+            match (site.callee_pops, site.caller_removes, exact(before)) {
+                (0, Some(removes), Some(at)) => {
+                    let first = i32::from(at) + i32::from(call.return_address_bytes)
+                        - i32::from(site.call_bytes);
+                    let arguments = first..first + i32::from(removes);
+                    self.slots
+                        .retain(|&slot, _| !arguments.contains(&i32::from(slot)));
+                }
+                // Which of the pushed words are arguments is not known. A
+                // saved register is taken to be none.
+                (pops, _, at) if pops == 0 || at.is_none() => {
+                    let pushed = &self.pushed;
+                    self.slots.retain(|slot, held| {
+                        !pushed.contains(slot)
+                            || matches!(
+                                held,
+                                Held::Original(Original::Bp | Original::Si | Original::Di)
+                            )
+                    });
+                }
+                _ => {}
+            }
+        }
+        // The higher of the two: what a probe allocates holds nothing yet.
+        if let Some(floor) = exact(before).max(exact(after)) {
+            self.slots.retain(|&slot, _| slot >= floor);
+        }
+        for (held, root) in self.registers.iter_mut().zip(ROOTS) {
+            if !call.preserves(root) {
+                *held = Held::Other;
+            }
+        }
+        if !call.preserves(ROOTS[DS]) {
+            self.loaded[0] = true;
+        }
+        if !call.preserves(ROOTS[SS]) {
+            self.loaded[1] = true;
+            found.leaves("the stack segment is changed");
+        }
+        if !call.preserves(ROOTS[DX]) {
+            self.dx.clear();
+        }
+        self.registers[SP] = after;
+        self.pushed.clear();
     }
 
     /// A write of `held`, `bits` wide, to `place`.
@@ -331,6 +518,11 @@ impl State {
             *loaded |= with;
         }
         self.dx.extend(&other.dx);
+        self.escaped |= other.escaped;
+        if let Some(at) = other.exposed {
+            self.expose(at);
+        }
+        self.pushed.extend(&other.pushed);
         *self != before
     }
 }
@@ -340,6 +532,10 @@ impl State {
 struct Findings {
     accesses: Vec<(i16, u16)>,
     unknown: Option<&'static str>,
+    /// An access through `sp` at an unknown offset that may reach the
+    /// return address. What left `sp` there is the better reason, where it
+    /// gave one.
+    past_access: bool,
     computed: Vec<(u64, &'static str)>,
     unproven: Vec<u64>,
     dx_read: BTreeSet<u64>,
@@ -351,6 +547,10 @@ struct Findings {
     defaults: BTreeSet<(u64, &'static str)>,
     loaded_access: Option<u64>,
     same_ds: BTreeSet<u64>,
+    changes: u8,
+    unsure: bool,
+    uses_frame: bool,
+    opaque_with_frame: Vec<u64>,
 }
 
 impl Findings {
@@ -382,6 +582,7 @@ impl Operands<'_> {
             self.found.dx_read.extend(&self.before.dx);
         }
         let held = self.before.registers[index];
+        self.found.uses_frame |= index == BP && held == Held::Original(Original::Bp);
         // A byte of an address is part of one.
         match held {
             Held::Stack { .. } if slice.bits != 16 => Held::Derived,
@@ -582,11 +783,12 @@ impl Operands<'_> {
                     Place::Alias(at)
                 }
             }
-            // Past a call or an instruction that is not lifted, which
-            // already leaves the accesses unknown. Below where `sp` was
-            // left, nothing lawfully reaches the return address.
+            // Past a call, an instruction that is not lifted or a probe of
+            // an unknown size. Below where `sp` was left, nothing lawfully
+            // reaches the return address.
             Held::Stack { at, relative: true } => {
                 if i32::from(at.wrapping_add(displaced)) + i32::from(bytes) > 0 {
+                    self.found.past_access = true;
                     Place::Anywhere
                 } else {
                     Place::Elsewhere
@@ -637,6 +839,16 @@ impl Operands<'_> {
         if !proven {
             self.found.unproven.push(address);
         }
+        for (bit, index, entry) in KEPT {
+            match self.before.registers[index] {
+                Held::Original(held) if held == entry => {}
+                Held::Reloaded | Held::Lost => self.found.unsure = true,
+                _ => self.found.changes |= 1 << bit,
+            }
+        }
+        if self.before.loaded[1] {
+            self.found.changes |= SS_CHANGED;
+        }
         None
     }
 
@@ -664,6 +876,13 @@ fn step(
     let calls = effects
         .iter()
         .any(|effect| matches!(effect, Effect::Call { .. }));
+    let modelled = effects.iter().find_map(|effect| match effect {
+        Effect::AbiCall {
+            convention: CallConvention::X86_16(call),
+            ..
+        } => call.site.map(|site| (*call, site)),
+        _ => None,
+    });
     let mut after = state.clone();
     let mut operands = Operands {
         before: state,
@@ -672,13 +891,33 @@ fn step(
     let mut writes: Vec<(usize, Held)> = Vec::new();
     let mut opaque = false;
     // The stack writes: where, how wide and what.
-    let mut stores: Vec<(Place, u16, Held)> = Vec::new();
+    let mut stores: Vec<(Place, u16, Held, bool)> = Vec::new();
     for effect in effects {
         match effect {
+            // The stack pointer after a modelled call is the call's to say.
+            Effect::Write {
+                destination: Location::Register { slice },
+                ..
+            } if modelled.is_some() && root(slice) == Some(SP) => {}
             Effect::Write {
                 destination, value, ..
             } => {
-                let held = operands.value(value);
+                // Pushing `bp` saves it and uses nothing.
+                let saves_frame = matches!(
+                    (destination, value),
+                    (Location::Memory { address, .. }, Value::Read { location })
+                        if address.base.as_ref().is_some_and(|base| {
+                            base.root == crate::ir::X86_16_STACK_POINTER
+                        }) && matches!(
+                            location.as_ref(),
+                            Location::Register { slice } if root(slice) == Some(BP)
+                        )
+                );
+                let held = if saves_frame {
+                    operands.before.registers[BP]
+                } else {
+                    operands.value(value)
+                };
                 match destination {
                     Location::Register { slice } => match root(slice) {
                         Some(index) if slice.bits == 16 => writes.push((index, held)),
@@ -691,8 +930,22 @@ fn step(
                             .unknown("a register that is not followed is written"),
                     },
                     Location::Memory { address, bits } => {
-                        stores.push((operands.access(address, *bits), *bits, held));
-                        operands.escape(held);
+                        let place = operands.access(address, *bits);
+                        // A constant address is none that was handed on.
+                        let pointed = address.base.is_some() || address.index.is_some();
+                        stores.push((place, *bits, held, pointed));
+                        // A word pushed is handed on only by the call that
+                        // finds it there.
+                        let pushed = address
+                            .base
+                            .as_ref()
+                            .is_some_and(|base| base.root == crate::ir::X86_16_STACK_POINTER);
+                        if pushed {
+                            operands.escape(held);
+                            after.escaped |= held.reaches_parameters();
+                        } else {
+                            after.hand_on(held, operands.found);
+                        }
                     }
                 }
             }
@@ -731,6 +984,11 @@ fn step(
                     operands.value(value);
                 }
             }
+            Effect::AbiCall { target, .. } if modelled.is_some() => {
+                if let ControlTarget::Indirect { value } = target {
+                    operands.value(value);
+                }
+            }
             Effect::Opaque { .. } => opaque = true,
             Effect::Return { .. } => {
                 if let Some(why) = operands.returns(address, far(address)) {
@@ -761,7 +1019,10 @@ fn step(
             _ => opaque = true,
         }
     }
-    for &(place, bits, held) in &stores {
+    for &(place, bits, held, pointed) in &stores {
+        if pointed && !matches!(place, Place::Slot(_)) {
+            after.forget_exposed();
+        }
         after.store(place, bits, held);
     }
     for &(index, held) in &writes {
@@ -786,7 +1047,30 @@ fn step(
             found.leaves("the stack segment is changed");
         }
     }
-    if calls {
+    // A push stores a word where it leaves `sp`.
+    if let (
+        Held::Stack {
+            at: from,
+            relative: false,
+        },
+        Held::Stack {
+            at: to,
+            relative: false,
+        },
+    ) = (state.registers[SP], after.registers[SP])
+    {
+        for &(place, ..) in &stores {
+            if let Place::Slot(at) = place
+                && (to..from).contains(&at)
+            {
+                after.pushed.insert(at);
+            }
+        }
+    }
+    if let Some((call, site)) = modelled {
+        after.modelled_call(call, site, found);
+    } else if calls {
+        after.pushed.clear();
         // The callee clobbers what the compilers' custom does not have it
         // preserve, and may pop its arguments.
         for (held, root) in after.registers.iter_mut().zip(ROOTS) {
@@ -799,6 +1083,9 @@ fn step(
         // A call's own opaque effect says only that the call is not
         // modelled, which the branch above stands for.
         found.unknown("an instruction is not lifted");
+        if state.registers[BP] == Held::Original(Original::Bp) {
+            found.opaque_with_frame.push(address);
+        }
         after.registers = [Held::Lost; ROOTS.len()];
         after.dx.clear();
     }
@@ -826,6 +1113,7 @@ pub(crate) fn evidence(blocks: &[IrBlock], entry: u64, far: &dyn Fn(u64) -> bool
     // Every register and set only climbs, so the states settle. What this
     // walk records of states that are not final yet is discarded.
     let mut discarded = Findings::default();
+    let mut conflict = false;
     while let Some(index) = work.pop_first() {
         let Some(mut state) = entering[index].clone() else {
             continue;
@@ -840,12 +1128,28 @@ pub(crate) fn evidence(blocks: &[IrBlock], entry: u64, far: &dyn Fn(u64) -> bool
                 &mut discarded,
             );
         }
+        state.pushed.clear();
         for successor in &blocks[index].successors {
             let Some(&next) = starts.get(successor) else {
                 continue;
             };
             let changed = match &mut entering[next] {
-                Some(known) => known.join(&state),
+                Some(known) => {
+                    conflict |= matches!(
+                        (known.registers[SP], state.registers[SP]),
+                        (
+                            Held::Stack {
+                                at: left,
+                                relative: false
+                            },
+                            Held::Stack {
+                                at: right,
+                                relative: false
+                            }
+                        ) if left != right
+                    );
+                    known.join(&state)
+                }
                 unknown => {
                     *unknown = Some(state.clone());
                     true
@@ -878,9 +1182,12 @@ pub(crate) fn evidence(blocks: &[IrBlock], entry: u64, far: &dyn Fn(u64) -> bool
         // that goes nowhere.
         if block.successors.is_empty()
             && !block.instructions.last().is_some_and(|last| {
-                last.effects
-                    .iter()
-                    .any(|effect| matches!(effect, Effect::Return { .. } | Effect::Call { .. }))
+                last.effects.iter().any(|effect| {
+                    matches!(
+                        effect,
+                        Effect::Return { .. } | Effect::Call { .. } | Effect::AbiCall { .. }
+                    )
+                })
             })
         {
             found.open = true;
@@ -895,7 +1202,11 @@ pub(crate) fn evidence(blocks: &[IrBlock], entry: u64, far: &dyn Fn(u64) -> bool
     }
     StackEvidence {
         accesses: found.accesses,
-        unknown: found.unknown,
+        unknown: found.unknown.or_else(|| {
+            found
+                .past_access
+                .then_some("an access goes through a stack address at an unknown offset")
+        }),
         open: found.open || !found.computed.is_empty(),
         defaults: found.defaults,
         computed: found.computed,
@@ -907,6 +1218,11 @@ pub(crate) fn evidence(blocks: &[IrBlock], entry: u64, far: &dyn Fn(u64) -> bool
             .iter()
             .find(|(write, _)| !found.dx_read.contains(write))
             .map(|(_, &at)| at),
+        conflict,
+        changes: found.changes,
+        unsure: found.unsure,
+        uses_frame: found.uses_frame,
+        opaque_with_frame: found.opaque_with_frame,
     }
 }
 
@@ -934,6 +1250,10 @@ pub(crate) fn name_segment(effects: &mut [Effect], segment: &str) {
             }
             | Effect::Call {
                 target: ControlTarget::Indirect { value },
+            }
+            | Effect::AbiCall {
+                target: ControlTarget::Indirect { value },
+                ..
             } => name_value(value, segment),
             _ => {}
         }

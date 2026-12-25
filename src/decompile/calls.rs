@@ -5923,8 +5923,11 @@ fn carry_return_registers(function: &Function, table: &mut CallTable, through_lo
         let Op::Call(site) = &function.value(id).op else {
             continue;
         };
+        // Not shown for 16-bit x86, whose arguments are all unknown: `ax`
+        // alone would read as the call's argument.
         let Some(var) = site
             .convention
+            .filter(|convention| !matches!(convention, CallConvention::X86_16(_)))
             .and_then(|convention| carried_register(function, convention))
         else {
             continue;

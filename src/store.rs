@@ -220,6 +220,14 @@ const ELF_X64_UNGUARDED_TABLES_ANALYZER: &str = concat!(
     identity_version!(),
     "+reachable-disassembly-elf-unguarded-tables-v1"
 );
+/// 16-bit x86 (`ne`, `mz`) under `AnalysisProfile::X86_16Calls`
+/// (one-function commands, and sweeps whose semantic key has bit 89): the
+/// graphs of the plans without that bit, which keep their analyzer name,
+/// with callee stack evidence (`crate::x86_16_calls::annotate`).
+const X86_16_CALLS_ANALYZER: &str = concat!(
+    identity_version!(),
+    "+reachable-disassembly-x86-16-callees-v1"
+);
 /// Linked ARM32 ELF under `AnalysisProfile::Current` (sweep profile v134
 /// and one-function commands): the function-bounds rules, with the
 /// Thumb-only core an ELF declares in its own metadata as observed mode
@@ -537,6 +545,17 @@ fn analyzer_version(
     // Sweep v134 plans without semantic bit 97 arrive as
     // `PreArm32ApcsFrames` and keep the ARM32 ELF core analyzer's name;
     // the profile is `Current` everywhere else.
+    // 16-bit x86 graphs with callee stack evidence; on every other image
+    // `X86_16Calls` is `Current`.
+    let segmented =
+        matches!(format, crate::ne::FORMAT | crate::mz::FORMAT) && architecture == "x86_16";
+    let profile = match profile {
+        AnalysisProfile::X86_16Calls | AnalysisProfile::Current if segmented => {
+            return X86_16_CALLS_ANALYZER;
+        }
+        AnalysisProfile::X86_16Calls => AnalysisProfile::Current,
+        profile => profile,
+    };
     let profile = match profile {
         AnalysisProfile::PreArm32ApcsFrames if format == "elf" && architecture == "arm" => {
             return ARM32_ELF_CORE_ANALYZER;
@@ -4074,6 +4093,7 @@ fn current_manifest(
                     | PE_I386_ABI_ANALYZER
                     | PE_I386_RET_ANALYZER
                     | PE_I386_CALLER_CLEANUP_ANALYZER
+                    | X86_16_CALLS_ANALYZER
                     | PE_UNWIND_IN_CODE_ANALYZER
                     | PE_DISPATCH_FORMS_ANALYZER
                     | PE_TOLERANT_DIRECTORY_ANALYZER
@@ -4273,6 +4293,7 @@ fn best_function_dir_manifest(
         Some(AnalysisProfile::I386Abi) => PE_I386_ABI_ANALYZER,
         Some(AnalysisProfile::I386Returns) => PE_I386_RET_ANALYZER,
         Some(AnalysisProfile::I386CallerCleanup) => PE_I386_CALLER_CLEANUP_ANALYZER,
+        Some(AnalysisProfile::X86_16Calls) => X86_16_CALLS_ANALYZER,
         Some(
             AnalysisProfile::PreMipsO32
             | AnalysisProfile::PrePeExceptionScopes
@@ -6097,7 +6118,10 @@ mod derived {
                 | ARM32_ELF_APCS_ANALYZER
                 // PE i386 defaults to v188. Reproduce v187 with `I386Returns`,
                 // v120 and v128 with `I386Abi`, and v70 with the bounds name.
-                | PE_I386_CALLER_CLEANUP_ANALYZER => &[
+                | PE_I386_CALLER_CLEANUP_ANALYZER
+                // 16-bit x86 defaults to the callee analyzer. A graph without
+                // a direct callee is the one `PreXbeKernelImports` names.
+                | X86_16_CALLS_ANALYZER => &[
                     AnalysisProfile::PreArm32ApcsFrames,
                     AnalysisProfile::PreLinuxSyscalls,
                     AnalysisProfile::PreBranchProofs,
@@ -7367,6 +7391,35 @@ mod tests {
         );
         assert!(!earlier_releases().iter().any(|release| release == "0.1.0"));
         Ok(())
+    }
+
+    #[test]
+    fn sixteen_bit_x86_callee_evidence_has_its_own_analyzer() {
+        for format in [crate::ne::FORMAT, crate::mz::FORMAT] {
+            let version = |profile| analyzer_version(profile, format, "x86_16", None);
+            assert_eq!(version(AnalysisProfile::Current), X86_16_CALLS_ANALYZER);
+            assert_eq!(version(AnalysisProfile::X86_16Calls), X86_16_CALLS_ANALYZER);
+            // A plan without semantic bit 89 keeps the name it had.
+            assert_ne!(
+                version(AnalysisProfile::PreXbeKernelImports),
+                X86_16_CALLS_ANALYZER
+            );
+        }
+        for (format, architecture) in [
+            ("pe", "i386"),
+            ("pe", "x86_64"),
+            ("elf", "x86_64"),
+            ("elf", "arm"),
+            ("macho", "aarch64"),
+            ("xbe", "i386"),
+        ] {
+            let version = |profile| analyzer_version(profile, format, architecture, None);
+            assert_eq!(
+                version(AnalysisProfile::X86_16Calls),
+                version(AnalysisProfile::Current),
+                "{format} {architecture}"
+            );
+        }
     }
 
     #[test]

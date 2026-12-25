@@ -371,6 +371,7 @@ fn analyse(session: &Session<'_>, function: &Function) -> Result<Prepared> {
     let graph_warnings: Vec<String> = graph
         .warnings
         .iter()
+        .filter(|warning| !warning.starts_with(crate::x86_16_calls::CALLEE_STACK_WARNING_PREFIX))
         .take(4)
         .map(|warning| clip(warning))
         .collect();

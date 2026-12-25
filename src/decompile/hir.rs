@@ -139,6 +139,8 @@ pub enum IssueKind {
     /// An i386 call uses the callee's ret immediate without a proof of
     /// its stack depth. Keep the call site partial even with all arguments.
     UnprovenI386Stack,
+    /// The same of a 16-bit x86 call.
+    UnprovenX86_16Stack,
     UnresolvedCallAbi,
     /// The block's continuation could not be derived from its last instruction.
     UnresolvedContinuation,
