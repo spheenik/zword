@@ -2293,8 +2293,7 @@ impl<S: Sink> Lower<'_, S> {
                 zero_flag,
                 ..
             } => {
-                if counter.root != "rcx" || counter.low_bit != 0 || !matches!(counter.bits, 32 | 64)
-                {
+                if !crate::ir::is_count_register(counter) {
                     return Err(Stop::Malformed);
                 }
                 let count = self.read_slice(counter)?;
@@ -3103,16 +3102,21 @@ fn effect_access(effect: &Effect) -> Result<(BTreeSet<Variable>, Vec<Variable>),
             reads.insert(Variable::Memory);
             writes.push(Variable::Memory);
         }
-        Effect::X86Divide { divisor, bits, .. } => {
+        Effect::X86Divide {
+            divisor,
+            bits,
+            registers,
+            ..
+        } => {
             if !matches!(bits, 8 | 16 | 32 | 64) {
                 return Err(Stop::Malformed);
             }
             value_reads([divisor], &mut reads)?;
-            reads.insert(register("rax"));
-            writes.push(register("rax"));
+            reads.insert(register(registers.accumulator()));
+            writes.push(register(registers.accumulator()));
             if *bits != 8 {
-                reads.insert(register("rdx"));
-                writes.push(register("rdx"));
+                reads.insert(register(registers.data()));
+                writes.push(register(registers.data()));
             }
             writes.push(Variable::Flags);
         }
@@ -3168,19 +3172,22 @@ fn effect_access(effect: &Effect) -> Result<(BTreeSet<Variable>, Vec<Variable>),
             writes.push(register("mxcsr_status"));
         }
         Effect::X86WideMultiply {
-            multiplier, bits, ..
+            multiplier,
+            bits,
+            registers,
+            ..
         } => {
             if !matches!(bits, 8 | 16 | 32 | 64) {
                 return Err(Stop::Malformed);
             }
             value_reads([multiplier], &mut reads)?;
-            reads.insert(register("rax"));
-            writes.push(register("rax"));
+            reads.insert(register(registers.accumulator()));
+            writes.push(register(registers.accumulator()));
             if *bits != 8 {
-                if *bits == 16 {
-                    reads.insert(register("rdx"));
+                if registers.multiply_reads_data(*bits) {
+                    reads.insert(register(registers.data()));
                 }
-                writes.push(register("rdx"));
+                writes.push(register(registers.data()));
             }
             writes.push(Variable::Flags);
         }

@@ -15,6 +15,9 @@ use super::summary::{
 /// What the header says of parameters found here.
 pub(super) const ASSUMPTION: &str = "stack words above the return address are parameters";
 
+/// What a function with a 16-bit software interrupt assumes.
+pub(super) const INTERRUPT_ASSUMPTION: &str = "software interrupts keep sp, bp and ss";
+
 /// Declare the stack parameters of a 16-bit x86 function, or say why they are
 /// unknown. `graph_partial` says the recorded graph has gaps.
 pub(super) fn infer(ir: &FunctionIr, graph_partial: bool, summary: &mut FunctionSummary) {
@@ -257,12 +260,143 @@ mod tests {
     }
 
     #[test]
+    fn a_multiply_and_a_divide_print_in_sixteen_bits() {
+        // push bp; mov bp, sp; mov ax, [bp+4]; mov bx, [bp+6]; mul bx;
+        // pop bp; ret
+        let product = text(
+            &["55", "8bec", "8b4604", "8b5e06", "f7e3", "5d", "c3"],
+            profile::current(),
+        );
+        assert_params(&product, "uint16_t stack_2, uint16_t stack_4");
+        assert!(
+            product.contains("(uint32_t)(uint16_t)stack_2 * (uint16_t)"),
+            "{product}"
+        );
+        // ...; mov ax, [bp+4]; xor dx, dx; mov bx, [bp+6]; div bx;
+        // mov ax, dx; ...
+        let remainder = text(
+            &[
+                "55", "8bec", "8b4604", "33d2", "8b5e06", "f7f3", "8bc2", "5d", "c3",
+            ],
+            profile::current(),
+        );
+        assert!(
+            remainder.contains("(uint16_t)stack_2 % (uint16_t)"),
+            "{remainder}"
+        );
+        // ...; mov ax, [bp+4]; cwd; mov bx, [bp+6]; idiv bx; ...
+        let quotient = text(
+            &["55", "8bec", "8b4604", "99", "8b5e06", "f7fb", "5d", "c3"],
+            profile::current(),
+        );
+        assert!(
+            quotient.contains("(int16_t)stack_2 / (int16_t)"),
+            "{quotient}"
+        );
+        // A 16-bit address is not an operand the intrinsic prints; the
+        // words read still count as parameters.
+        // ...; mov ax, [bp+4]; mul word [bp+6]; pop bp; ret
+        let memory = text(
+            &["55", "8bec", "8b4604", "f76606", "5d", "c3"],
+            profile::current(),
+        );
+        assert_params(&memory, "uint16_t stack_2, uint16_t stack_4");
+        assert!(
+            memory.contains("__x86_wide_multiply_bits16__ax(ax=stack_2)"),
+            "{memory}"
+        );
+        // ...; mov ax, [bp+4]; cwd; idiv word [bp+6]; pop bp; ret
+        let memory_divide = text(
+            &["55", "8bec", "8b4604", "99", "f77e06", "5d", "c3"],
+            profile::current(),
+        );
+        assert_params(&memory_divide, "uint16_t stack_2, uint16_t stack_4");
+        for output in [product, remainder, quotient, memory, memory_divide] {
+            assert!(!output.contains("rax"), "{output}");
+            assert!(!output.contains("rdx"), "{output}");
+        }
+    }
+
+    #[test]
+    fn an_interrupt_shows_its_number_and_keeps_the_parameters() {
+        // push bp; mov bp, sp; mov dx, [bp+4]; mov ah, 9; int 21h;
+        // mov ax, [bp+6]; pop bp; ret
+        let code: [&str; 8] = ["55", "8bec", "8b5604", "b409", "cd21", "8b4606", "5d", "c3"];
+        let result = decompiled(
+            &[(&code, &[])],
+            AnalysisStatus::Complete,
+            profile::current(),
+        );
+        assert_ne!(result.status, DecompilationStatus::Complete);
+        let output = text(&code, profile::current());
+        assert!(
+            output.contains("software interrupt 21h runs code that is not analysed"),
+            "{output}"
+        );
+        assert!(
+            output.contains("software interrupts keep sp, bp and ss"),
+            "{output}"
+        );
+        assert_params(&output, "uint16_t stack_2, uint16_t stack_4");
+        // lea dx, [bp+4]; int 21h: the service may write the parameters.
+        let output = newer(&[
+            "55".into(),
+            "8bec".into(),
+            "8d5604".into(),
+            "cd21".into(),
+            "5d".into(),
+            "c3".into(),
+        ]);
+        assert_unknown(&output, "a stack address escapes");
+    }
+
+    #[test]
+    fn a_string_instruction_keeps_the_parameters_unless_it_reaches_the_stack() {
+        // push bp; mov bp, sp; mov di, [bp+4]; mov cx, 8; rep stosb; pop bp; ret
+        let output = text(
+            &["55", "8bec", "8b7e04", "b90800", "f3aa", "5d", "c3"],
+            profile::current(),
+        );
+        assert!(output.contains("rep stosb stores at es:di"), "{output}");
+        assert_params(&output, "uint16_t stack_2");
+        // ...; lea si, [bp+4]; movsw: it copies from the parameters.
+        let output = text(
+            &["55", "8bec", "8d7604", "a5", "5d", "c3"],
+            profile::current(),
+        );
+        assert_unknown(&output, "a string instruction goes through a stack address");
+    }
+
+    #[test]
+    fn a_table_lookup_prints_its_unsigned_index() {
+        // mov bx, 0x100; mov al, 0x83; xlatb; ret
+        let output = text(&["bb0001", "b083", "d7", "c3"], profile::current());
+        assert!(output.contains("*(uint8_t*)0x183"), "{output}");
+    }
+
+    #[test]
+    fn a_string_store_of_a_stack_address_counts_as_a_store_of_it() {
+        // push bp; mov bp, sp; lea ax, [bp+4]; stosw; pop bp; ret
+        let output = text(
+            &["55", "8bec", "8d4604", "ab", "5d", "c3"],
+            profile::current(),
+        );
+        assert!(output.contains("unknown arguments"), "{output}");
+        // ...; lea ax, [bp-2]: a local is exposed, the parameters stay.
+        let output = text(
+            &["55", "8bec", "8d46fe", "ab", "5d", "c3"],
+            profile::current(),
+        );
+        assert!(!output.contains("unknown arguments"), "{output}");
+    }
+
+    #[test]
     fn calls_and_unlifted_instructions_leave_parameters_unknown() {
-        // call near; mul bx; int 21h
+        // call near; pushf; int 21h
         for (extra, why) in [
             ("e80000", "the function has calls"),
-            ("f7e3", "an instruction is not lifted"),
-            ("cd21", "an instruction is not lifted"),
+            ("9c", "an instruction is not lifted"),
+            ("9c", "an instruction is not lifted"),
         ] {
             let mut code = body(4, "c3");
             code.insert(3, extra.to_owned());
@@ -577,8 +711,10 @@ void sub_10000000(/* unknown arguments */) {
         assert!(unproven(&["e80000", "c3"]));
         // The frame restores sp: push bp; mov bp, sp; call; mov sp, bp
         assert!(!unproven(&["55", "8bec", "e80000", "89ec", "5d", "c3"]));
-        // int 0x10 takes bp with it
-        assert!(unproven(&["55", "8bec", "cd10", "89ec", "5d", "c3"]));
+        // int 0x25 is not lifted and may take bp with it; int 0x10 is
+        // assumed to keep it
+        assert!(unproven(&["55", "8bec", "cd25", "89ec", "5d", "c3"]));
+        assert!(!unproven(&["55", "8bec", "cd10", "89ec", "5d", "c3"]));
         // mov byte [bp+si-8], 0: the index may reach the return address
         let code = ["55", "8bec", "83ec08", "c642f800", "89ec", "5d", "c3"];
         assert!(unproven(&code));
@@ -1048,9 +1184,9 @@ void sub_10000000() {
 
     #[test]
     fn an_unknown_parameter_list_leaves_the_function_partial() {
-        // mul bx; ret
+        // pushf; ret
         let result = decompiled(
-            &[(&["f7e3", "c3"], &[])],
+            &[(&["9c", "c3"], &[])],
             AnalysisStatus::Complete,
             profile::current(),
         );

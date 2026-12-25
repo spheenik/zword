@@ -176,6 +176,25 @@ pub(crate) fn x86_16_segment_loaded(segment: &str) -> &'static str {
     }
 }
 
+/// How the reason of the bounded effect of a 16-bit x86 software interrupt
+/// begins.
+pub(crate) const X86_16_INTERRUPT: &str = "software interrupt ";
+
+/// The reason of the bounded effect of INT `number` in 16-bit x86 code.
+pub(crate) fn x86_16_interrupt(number: u8) -> String {
+    format!("{X86_16_INTERRUPT}{number:02x}h runs code that is not analysed")
+}
+
+/// Whether `reason` is that of the bounded effect of IN, OUT, STI or CLI in
+/// 16-bit x86 code.
+pub(crate) fn x86_16_device(reason: &str) -> bool {
+    reason.starts_with("port ") || reason.starts_with("interrupts are ")
+}
+
+/// How the reason of the bounded effect of a 16-bit x86 string instruction
+/// begins.
+pub(crate) const X86_16_STRING: &str = "string instruction ";
+
 pub use crate::x86_32_abi::{I386Basis, I386Call, I386Kind};
 
 pub(crate) const fn supports_schema(version: u32) -> bool {
@@ -1227,6 +1246,17 @@ pub(crate) fn is_call_stack_adjustment(effect: &Effect) -> bool {
 /// The name a register root is printed under.
 pub(crate) fn printed_root(root: &str) -> &str {
     root.strip_prefix(X86_16_ROOT_PREFIX).unwrap_or(root)
+}
+
+/// Whether `counter` is a register LOOP and JCXZ count in: ECX or RCX, or
+/// CX in 16-bit code.
+pub(crate) fn is_count_register(counter: &RegisterSlice) -> bool {
+    counter.low_bit == 0
+        && match counter.bits {
+            32 | 64 => counter.root == "rcx",
+            16 => counter.root == "x86_16_cx",
+            _ => false,
+        }
 }
 
 pub(crate) fn register_root_bits(root: &str) -> u8 {
@@ -2633,6 +2663,45 @@ impl X86FloatOp {
     }
 }
 
+/// The general registers an x86 effect names implicitly: the 64-bit roots,
+/// or the 16-bit ones of a function lifted with its stack frame (profile bit
+/// 89).
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum X86Registers {
+    #[default]
+    X86_64,
+    X86_16,
+}
+
+impl X86Registers {
+    pub(crate) fn is_x86_64(&self) -> bool {
+        *self == Self::X86_64
+    }
+
+    /// The root holding AL, AX, EAX or RAX.
+    pub(crate) fn accumulator(self) -> &'static str {
+        match self {
+            Self::X86_64 => "rax",
+            Self::X86_16 => "x86_16_ax",
+        }
+    }
+
+    /// The root holding the high half of a wide product or dividend.
+    pub(crate) fn data(self) -> &'static str {
+        match self {
+            Self::X86_64 => "rdx",
+            Self::X86_16 => "x86_16_dx",
+        }
+    }
+
+    /// Whether a `bits`-wide multiply reads the data root it writes: at 16
+    /// bits of a 64-bit register the upper bits are kept.
+    pub(crate) fn multiply_reads_data(self, bits: u16) -> bool {
+        bits == 16 && self == Self::X86_64
+    }
+}
+
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum X86Flag {
@@ -3304,6 +3373,9 @@ pub enum Effect {
         divisor: Value,
         bits: u16,
         signed: bool,
+        /// The roots standing for RAX and RDX here.
+        #[serde(default, skip_serializing_if = "X86Registers::is_x86_64")]
+        registers: X86Registers,
     },
     /// Select a bit with the index reduced modulo the operand width. CF
     /// receives the original bit and ZF is preserved. OF/SF/AF/PF are undefined.
@@ -3332,6 +3404,9 @@ pub enum Effect {
         multiplier: Value,
         bits: u16,
         signed: bool,
+        /// The roots standing for RAX and RDX here.
+        #[serde(default, skip_serializing_if = "X86Registers::is_x86_64")]
+        registers: X86Registers,
     },
     /// An x86 SSE scalar floating-point operation on the successful path
     /// (IR schema 33). `bits` is the width of the floating-point value the
@@ -6446,6 +6521,7 @@ fn lift_divide(instruction: &Instruction) -> (LiftStatus, Vec<Effect>) {
             divisor: read(divisor),
             bits,
             signed: instruction.mnemonic() == Mnemonic::Idiv,
+            registers: Default::default(),
         }],
     )
 }
@@ -6462,6 +6538,7 @@ fn lift_wide_multiply(instruction: &Instruction) -> (LiftStatus, Vec<Effect>) {
             multiplier: read(multiplier),
             bits,
             signed: instruction.mnemonic() == Mnemonic::Imul,
+            registers: Default::default(),
         }],
     )
 }
@@ -7324,6 +7401,7 @@ mod tests {
                     multiplier: Value::Read { location },
                     bits: width,
                     signed: is_signed,
+                    ..
                 },
             ] = instruction.effects.as_slice()
             else {
@@ -7454,6 +7532,7 @@ mod tests {
                     }),
                     bits,
                     signed,
+                    registers: Default::default(),
                 }],
             );
             assert_eq!(
@@ -7466,7 +7545,7 @@ mod tests {
         assert_eq!(ir.status, LiftStatus::Exact);
         assert!(matches!(
             ir.effects.as_slice(),
-            [Effect::X86Divide { divisor: Value::Read { location }, bits: 64, signed: true }]
+            [Effect::X86Divide { divisor: Value::Read { location }, bits: 64, signed: true, .. }]
                 if matches!(location.as_ref(), Location::Memory { address, bits: 64 }
                     if address.segment.as_deref() == Some("fs")
                         && address.base.as_ref().is_some_and(|base| base.root == "rax")

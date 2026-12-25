@@ -132,9 +132,21 @@ fn lift_plain(instruction: &Instruction, schema_version: u32) -> (LiftStatus, Ve
     }
 }
 
+/// CLC, STC, CMC, CLD and STD.
+pub(super) fn flag_update(mnemonic: Mnemonic) -> Option<Vec<Effect>> {
+    let (flag, update) = match mnemonic {
+        Mnemonic::Clc => (X86Flag::Carry, X86BitUpdate::Reset),
+        Mnemonic::Stc => (X86Flag::Carry, X86BitUpdate::Set),
+        Mnemonic::Cmc => (X86Flag::Carry, X86BitUpdate::Complement),
+        Mnemonic::Cld => (X86Flag::Direction, X86BitUpdate::Reset),
+        Mnemonic::Std => (X86Flag::Direction, X86BitUpdate::Set),
+        _ => return None,
+    };
+    Some(vec![Effect::X86FlagUpdate { flag, update }])
+}
+
 fn lift_core(instruction: &Instruction) -> Option<Vec<Effect>> {
     use Mnemonic::*;
-    let flag = |flag, update| Some(vec![Effect::X86FlagUpdate { flag, update }]);
     match instruction.mnemonic() {
         Adc => lift_carry(instruction, BinaryOp::Add, FlagRule::X86AddCarry),
         Sbb => lift_carry(instruction, BinaryOp::Subtract, FlagRule::X86SubtractBorrow),
@@ -168,11 +180,7 @@ fn lift_core(instruction: &Instruction) -> Option<Vec<Effect>> {
         Pext => lift_parallel_bits(instruction, BinaryOp::BitExtract),
         Rorx => lift_rorx(instruction),
         Mulx => lift_mulx(instruction),
-        Clc => flag(X86Flag::Carry, X86BitUpdate::Reset),
-        Stc => flag(X86Flag::Carry, X86BitUpdate::Set),
-        Cmc => flag(X86Flag::Carry, X86BitUpdate::Complement),
-        Cld => flag(X86Flag::Direction, X86BitUpdate::Reset),
-        Std => flag(X86Flag::Direction, X86BitUpdate::Set),
+        Clc | Stc | Cmc | Cld | Std => flag_update(instruction.mnemonic()),
         Lahf => Some(vec![Effect::X86LoadAh]),
         Sahf => Some(vec![Effect::Flags {
             op: BinaryOp::Or,
@@ -372,8 +380,11 @@ fn lift_exchange(instruction: &Instruction) -> Option<Vec<Effect>> {
     if instruction.op_count() != 2 {
         return None;
     }
-    let first = location(instruction, 0)?;
-    let second = location(instruction, 1)?;
+    exchange(location(instruction, 0)?, location(instruction, 1)?)
+}
+
+/// XCHG of two registers, or of a register and memory.
+pub(super) fn exchange(first: Location, second: Location) -> Option<Vec<Effect>> {
     if location_bits(&first) != location_bits(&second) {
         return None;
     }
@@ -492,6 +503,18 @@ fn lift_rotate(instruction: &Instruction, op: BinaryOp) -> Option<Vec<Effect>> {
     let destination = location(instruction, 0)?;
     let bits = location_bits(&destination);
     let (count, constant) = rotate_count(instruction, 1, &destination, count_modulus(bits))?;
+    Some(rotate(destination, op, count, constant))
+}
+
+/// ROL or ROR of `destination` by `count`, which is `constant` once masked
+/// where it is one.
+pub(super) fn rotate(
+    destination: Location,
+    op: BinaryOp,
+    count: Value,
+    constant: Option<u64>,
+) -> Vec<Effect> {
+    let bits = location_bits(&destination);
     let left = read(destination.clone());
     // A register destination is written even at a zero count, which
     // clears the upper half of a 32-bit destination's root.
@@ -508,7 +531,7 @@ fn lift_rotate(instruction: &Instruction, op: BinaryOp) -> Option<Vec<Effect>> {
             bits,
         });
     }
-    Some(effects)
+    effects
 }
 
 fn lift_rotate_carry(instruction: &Instruction, left: bool) -> Option<Vec<Effect>> {
@@ -728,24 +751,41 @@ fn lift_count_branch(instruction: &Instruction) -> Option<Vec<Effect>> {
         Code::Loopne_rel8_64_RCX => (Register::RCX, true, Some(false)),
         _ => return None,
     };
-    let counter = register_slice(counter)?;
+    Some(count_branch(
+        register_slice(counter)?,
+        decrement,
+        zero_flag,
+        instruction.near_branch_target(),
+    ))
+}
+
+/// A branch to `target` on `counter`, which `decrement` counts down first
+/// (LOOP) or leaves alone (JRCXZ, JCXZ). `zero_flag` is the ZF a LOOPE or
+/// LOOPNE also needs.
+pub(super) fn count_branch(
+    counter: RegisterSlice,
+    decrement: bool,
+    zero_flag: Option<bool>,
+    target: u64,
+) -> Vec<Effect> {
     let mut effects = Vec::with_capacity(2);
     if decrement {
         let register = Location::Register {
             slice: counter.clone(),
         };
+        let bits = u16::from(counter.bits);
         effects.push(write(
             register.clone(),
-            binary_constant(BinaryOp::Subtract, read(register), 1, 64),
+            binary_constant(BinaryOp::Subtract, read(register), 1, bits),
         ));
     }
     effects.push(Effect::X86CountBranch {
-        target: instruction.near_branch_target(),
+        target,
         counter,
         decrement,
         zero_flag,
     });
-    Some(effects)
+    effects
 }
 
 /// The reason recorded with the syscall bound. It states that the bound is
@@ -783,7 +823,7 @@ fn lift_syscall() -> (LiftStatus, Vec<Effect>) {
     )
 }
 
-fn string_operation(code: Code) -> Option<(X86StringOp, u16)> {
+pub(super) fn string_operation(code: Code) -> Option<(X86StringOp, u16)> {
     use Code::*;
     use X86StringOp::*;
     Some(match code {

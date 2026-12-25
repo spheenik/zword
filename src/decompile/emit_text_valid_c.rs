@@ -30,6 +30,7 @@
 //!   instead of `&reg=var`, which assigns to an address.
 
 use super::*;
+use crate::ir::X86Registers;
 
 impl Printer<'_> {
     /// The suffix the valid-C layer adds to an effect intrinsic's name:
@@ -338,23 +339,33 @@ impl Printer<'_> {
         if !self.valid_c {
             return false;
         }
-        let Some(low) = self.input_of(reads, args, "rax") else {
+        let (Effect::X86Divide { registers, .. } | Effect::X86WideMultiply { registers, .. }) =
+            *effect
+        else {
+            return false;
+        };
+        let Some(low) = self.input_of(reads, args, registers.accumulator()) else {
             return false;
         };
         let start = line.text.len();
         let tokens = line.tokens.len();
+        // The result is named as it prints, which drops a 16-bit root's
+        // prefix.
+        let accumulator = crate::ir::printed_root(registers.accumulator());
+        let data = crate::ir::printed_root(registers.data());
         let printed = match *effect {
             Effect::X86Divide {
                 ref divisor,
-                bits: bits @ (32 | 64),
+                bits,
                 signed,
-            } => {
-                let Some(high) = self.input_of(reads, args, "rdx") else {
+                registers,
+            } if typed_width(bits, registers) => {
+                let Some(high) = self.input_of(reads, args, registers.data()) else {
                     return false;
                 };
                 let operator = match result {
-                    "rax" => " / ",
-                    "rdx" => " % ",
+                    root if root == accumulator => " / ",
+                    root if root == data => " % ",
                     _ => return false,
                 };
                 if !self.extends_dividend(low, high, bits, signed) {
@@ -371,10 +382,16 @@ impl Printer<'_> {
                 ref multiplier,
                 bits,
                 signed,
+                registers,
             } => match (result, bits) {
                 // The low half: the product modulo 2^bits.
-                ("rax", 32 | 64) => {
+                (root, _) if root == accumulator && typed_width(bits, registers) => {
                     let _ = write!(line.text, "(uint{bits}_t)(");
+                    // Two 16-bit operands are promoted to `int`, which
+                    // their product can overflow.
+                    if bits == 16 {
+                        line.text.push_str("(uint32_t)");
+                    }
                     self.typed_low(line, low, bits, false);
                     line.text.push_str(" * ");
                     let printed = self.typed_source(line, multiplier, bits, false, reads, args);
@@ -383,10 +400,12 @@ impl Printer<'_> {
                 }
                 // The high half: the product in the next wider type,
                 // shifted down by the width.
-                ("rdx", 32 | 64) => {
+                (root, _) if root == data && typed_width(bits, registers) => {
                     let (wide, narrow) = match (bits, signed) {
                         (64, false) => ("unsigned __int128", "uint64_t"),
                         (64, true) => ("__int128", "int64_t"),
+                        (16, false) => ("uint32_t", "uint16_t"),
+                        (16, true) => ("int32_t", "int16_t"),
                         (_, false) => ("uint64_t", "uint32_t"),
                         (_, true) => ("int64_t", "int32_t"),
                     };
@@ -410,4 +429,11 @@ impl Printer<'_> {
         }
         true
     }
+}
+
+/// Whether a multiply or divide of `bits` bits prints in C's types: its
+/// halves are whole registers, which at 16 bits they are only in a 16-bit
+/// function.
+fn typed_width(bits: u16, registers: X86Registers) -> bool {
+    matches!(bits, 32 | 64) || bits == 16 && registers == X86Registers::X86_16
 }

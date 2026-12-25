@@ -429,7 +429,24 @@ fn is_register(slice: &RegisterSlice, root: &str) -> bool {
 }
 
 fn writes_register(effect: &Effect, root: &str) -> bool {
-    matches!(effect, Effect::Write { destination: Location::Register { slice }, .. } if slice.root == root)
+    match effect {
+        Effect::Write {
+            destination: Location::Register { slice },
+            ..
+        }
+        | Effect::X86RotateCarry {
+            destination: Location::Register { slice },
+            ..
+        } => slice.root == root,
+        Effect::BoundedOpaque { registers, .. } => registers.iter().any(|name| name == root),
+        Effect::X86WideMultiply {
+            bits, registers, ..
+        }
+        | Effect::X86Divide {
+            bits, registers, ..
+        } => root == registers.accumulator() || *bits != 8 && root == registers.data(),
+        _ => false,
+    }
 }
 
 /// The words pushed at the end of `before`, the last one first, each with the
@@ -509,6 +526,7 @@ fn constant_ax(before: &[InstructionIr]) -> Option<u16> {
                 Effect::Call { .. } | Effect::AbiCall { .. } | Effect::Opaque { .. } => {
                     return None;
                 }
+                effect if writes_register(effect, "x86_16_ax") => return None,
                 _ => {}
             }
         }

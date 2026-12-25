@@ -947,16 +947,21 @@ fn effect_access(
             }
             access.writes = Writes::One(flags);
         }
-        Effect::X86Divide { divisor, bits, .. } => {
+        Effect::X86Divide {
+            divisor,
+            bits,
+            registers,
+            ..
+        } => {
             value_reads([divisor], &mut access.reads, remaining_nodes)?;
             // Both outputs and the flags belong to one instruction. The old
             // accumulator pair also supplies a divisor that aliases either root.
-            let rax = register("rax");
+            let rax = register(registers.accumulator());
             access.reads.insert(rax.clone());
             let mut outputs = Vec::with_capacity(if *bits == 8 { 2 } else { 3 });
             outputs.push(rax);
             if *bits != 8 {
-                let rdx = register("rdx");
+                let rdx = register(registers.data());
                 access.reads.insert(rdx.clone());
                 outputs.push(rdx);
             }
@@ -1019,16 +1024,19 @@ fn effect_access(
             };
         }
         Effect::X86WideMultiply {
-            multiplier, bits, ..
+            multiplier,
+            bits,
+            registers,
+            ..
         } => {
             value_reads([multiplier], &mut access.reads, remaining_nodes)?;
-            let rax = register("rax");
+            let rax = register(registers.accumulator());
             access.reads.insert(rax.clone());
             access.writes = if *bits == 8 {
                 Writes::Many(Box::new([rax, Variable::Flags]))
             } else {
-                let rdx = register("rdx");
-                if *bits == 16 {
+                let rdx = register(registers.data());
+                if registers.multiply_reads_data(*bits) {
                     access.reads.insert(rdx.clone());
                 }
                 Writes::Many(Box::new([rax, rdx, Variable::Flags]))
@@ -1431,7 +1439,7 @@ fn x86_core_access(
         Effect::X86CountBranch {
             counter, zero_flag, ..
         } => {
-            if counter.root != "rcx" || counter.low_bit != 0 || !matches!(counter.bits, 32 | 64) {
+            if !crate::ir::is_count_register(counter) {
                 return Err(SsaIssue::SourceSchema);
             }
             access.reads.insert(register(&counter.root));
@@ -2032,16 +2040,19 @@ mod tests {
                     },
                     bits: 8,
                     signed: false,
+                    registers: Default::default(),
                 },
                 Effect::X86WideMultiply {
                     multiplier: constant(9),
                     bits: 16,
                     signed: true,
+                    registers: Default::default(),
                 },
                 Effect::X86WideMultiply {
                     multiplier: constant(9),
                     bits: 32,
                     signed: false,
+                    registers: Default::default(),
                 },
             ],
         )]));

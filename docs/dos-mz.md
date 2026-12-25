@@ -51,7 +51,8 @@ like instructions, and `--assume-entry` refuses an address inside it.
 - **Interrupts** return to the next instruction, except `int 20h`, `int 27h`
   and the `int 21h` functions 4Ch and 31h, which end the program, and
   `int 34h` to `3Fh`, which the floating-point emulator and overlay managers
-  follow with data. Their effects are not modelled.
+  follow with data. What they do is not modelled; see
+  [NE](ne-16bit.md#lifting) for what they may change.
 
 ## Limits
 
@@ -69,8 +70,8 @@ like instructions, and `--assume-entry` refuses an address inside it.
 - Overlays and other data after the program image are not mapped. A warning
   gives their size.
 - `.COM` files, and LE programs such as those of DOS/4GW, are not supported.
-- String instructions and the other forms listed for
-  [NE](ne-16bit.md#lifting) are explicit unsupported effects. Calls are not
+- The forms [NE](ne-16bit.md#lifting) lists as left unsupported are explicit
+  unsupported effects, and string instructions are only bounded. Calls are not
   modelled, so a function that calls is `partial`; see
   [stack frames and parameters](ne-16bit.md#stack-frames-and-parameters).
 

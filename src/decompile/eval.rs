@@ -22,7 +22,7 @@ use crate::ir::{
     Aarch64AesOp, Aarch64Condition, Arm32Condition, BinaryOp, CallConvention, ControlTarget,
     Effect, EffectiveAddress, FlagRule, FunctionIr, InstructionIr, IrBlock, LiftStatus, Location,
     PackedBinaryOp, RegisterSlice, SelectCondition, Value, X86BitCountOp, X86BitUpdate, X86Flag,
-    X86Repeat, X86StringOp, X86SystemOp, r5900_gpr_slice,
+    X86Registers, X86Repeat, X86StringOp, X86SystemOp, r5900_gpr_slice,
 };
 use crate::ssa::Variable;
 
@@ -1571,17 +1571,19 @@ impl Machine {
                 multiplier,
                 bits,
                 signed: sign,
+                registers,
             } => {
                 if !matches!(bits, 8 | 16 | 32 | 64) {
                     return unmodeled("wide multiply width");
                 }
                 let bits = *bits;
-                let rax = self.register("rax");
+                let (rax_root, rdx_root) = (registers.accumulator(), registers.data());
+                let rax = self.register(rax_root);
                 let multiplier = self.value(multiplier)?;
-                let old_rdx = self.register("rdx");
-                staged.mark(Key::Register("rax".to_owned()), index);
+                let old_rdx = self.register(rdx_root);
+                staged.mark(Key::Register(rax_root.to_owned()), index);
                 if bits != 8 {
-                    staged.mark(Key::Register("rdx".to_owned()), index);
+                    staged.mark(Key::Register(rdx_root.to_owned()), index);
                 }
                 staged.mark(Key::Flags, index);
                 let product = match (rax, multiplier) {
@@ -1618,23 +1620,23 @@ impl Machine {
                         };
                         staged
                             .registers
-                            .push(("rax".to_owned(), merge(rax, ax, 16)));
+                            .push((rax_root.to_owned(), merge(rax, ax, 16)));
                     }
                     16 => {
                         staged
                             .registers
-                            .push(("rax".to_owned(), merge(rax, low, 16)));
+                            .push((rax_root.to_owned(), merge(rax, low, 16)));
                         staged
                             .registers
-                            .push(("rdx".to_owned(), merge(old_rdx, high, 16)));
+                            .push((rdx_root.to_owned(), merge(old_rdx, high, 16)));
                     }
                     32 => {
-                        staged.registers.push(("rax".to_owned(), low));
-                        staged.registers.push(("rdx".to_owned(), high));
+                        staged.registers.push((rax_root.to_owned(), low));
+                        staged.registers.push((rdx_root.to_owned(), high));
                     }
                     _ => {
-                        staged.registers.push(("rax".to_owned(), low));
-                        staged.registers.push(("rdx".to_owned(), high));
+                        staged.registers.push((rax_root.to_owned(), low));
+                        staged.registers.push((rdx_root.to_owned(), high));
                     }
                 }
             }
@@ -1910,7 +1912,8 @@ impl Machine {
                 divisor,
                 bits,
                 signed,
-            } => self.stage_x86_divide(staged, index, divisor, *bits, *signed)?,
+                registers,
+            } => self.stage_x86_divide(staged, index, divisor, *bits, *signed, *registers)?,
             Effect::X86BitTest {
                 target,
                 index: bit,
@@ -2712,12 +2715,14 @@ impl Machine {
         divisor: &Value,
         bits: u16,
         sign: bool,
+        registers: X86Registers,
     ) -> Result<(), Unmodeled> {
         if !matches!(bits, 8 | 16 | 32 | 64) {
             return unmodeled("divide width");
         }
-        let rax = self.register("rax");
-        let rdx = self.register("rdx");
+        let (rax_root, rdx_root) = (registers.accumulator(), registers.data());
+        let rax = self.register(rax_root);
+        let rdx = self.register(rdx_root);
         let divisor = self.value(divisor)?.map(|value| value & mask(bits));
         let dividend = match bits {
             8 => rax.map(|rax| rax & 0xffff),
@@ -2769,21 +2774,21 @@ impl Machine {
                     (Some(quotient), Some(remainder)) => Some(quotient | (remainder << 8)),
                     _ => None,
                 };
-                self.stage_register(staged, effect, &slice("rax", 0, 16), ax, false)?;
+                self.stage_register(staged, effect, &slice(rax_root, 0, 16), ax, false)?;
             }
             _ => {
                 let narrow = bits as u8;
                 self.stage_register(
                     staged,
                     effect,
-                    &slice("rax", 0, narrow),
+                    &slice(rax_root, 0, narrow),
                     quotient,
                     bits == 32,
                 )?;
                 self.stage_register(
                     staged,
                     effect,
-                    &slice("rdx", 0, narrow),
+                    &slice(rdx_root, 0, narrow),
                     remainder,
                     bits == 32,
                 )?;

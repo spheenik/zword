@@ -864,6 +864,56 @@ fn root(slice: &RegisterSlice) -> Option<usize> {
     ROOTS.iter().position(|&name| slice.root == name)
 }
 
+/// The whole of the 16-bit register `root`.
+fn word(root: &str) -> RegisterSlice {
+    RegisterSlice {
+        root: root.into(),
+        low_bit: 0,
+        bits: 16,
+    }
+}
+
+/// Give `destination` the word `held`.
+fn assign(
+    destination: &Location,
+    held: Held,
+    operands: &mut Operands<'_>,
+    after: &mut State,
+    writes: &mut Vec<(usize, Held)>,
+    stores: &mut Vec<(Place, u16, Held, bool)>,
+) {
+    match destination {
+        Location::Register { slice } => match root(slice) {
+            Some(index) if slice.bits == 16 => writes.push((index, held)),
+            Some(index) => {
+                let kept = operands.before.registers[index];
+                writes.push((index, operands.arithmetic(&[kept, held])));
+            }
+            None => operands
+                .found
+                .unknown("a register that is not followed is written"),
+        },
+        Location::Memory { address, bits } => {
+            let place = operands.access(address, *bits);
+            // A constant address is none that was handed on.
+            let pointed = address.base.is_some() || address.index.is_some();
+            stores.push((place, *bits, held, pointed));
+            // A word pushed is handed on only by the call that finds it
+            // there.
+            let pushed = address
+                .base
+                .as_ref()
+                .is_some_and(|base| base.root == crate::ir::X86_16_STACK_POINTER);
+            if pushed {
+                operands.escape(held);
+                after.escaped |= held.reaches_parameters();
+            } else {
+                after.hand_on(held, operands.found);
+            }
+        }
+    }
+}
+
 fn step(
     state: &mut State,
     address: u64,
@@ -918,40 +968,154 @@ fn step(
                 } else {
                     operands.value(value)
                 };
-                match destination {
-                    Location::Register { slice } => match root(slice) {
-                        Some(index) if slice.bits == 16 => writes.push((index, held)),
-                        Some(index) => {
-                            let kept = operands.before.registers[index];
-                            writes.push((index, operands.arithmetic(&[kept, held])));
-                        }
-                        None => operands
-                            .found
-                            .unknown("a register that is not followed is written"),
-                    },
-                    Location::Memory { address, bits } => {
-                        let place = operands.access(address, *bits);
-                        // A constant address is none that was handed on.
-                        let pointed = address.base.is_some() || address.index.is_some();
-                        stores.push((place, *bits, held, pointed));
-                        // A word pushed is handed on only by the call that
-                        // finds it there.
-                        let pushed = address
-                            .base
-                            .as_ref()
-                            .is_some_and(|base| base.root == crate::ir::X86_16_STACK_POINTER);
-                        if pushed {
-                            operands.escape(held);
-                            after.escaped |= held.reaches_parameters();
-                        } else {
-                            after.hand_on(held, operands.found);
-                        }
+                assign(
+                    destination,
+                    held,
+                    &mut operands,
+                    &mut after,
+                    &mut writes,
+                    &mut stores,
+                );
+            }
+            Effect::X86RotateCarry {
+                destination, count, ..
+            } => {
+                let held = [
+                    operands.value(&Value::Read {
+                        location: Box::new(destination.clone()),
+                    }),
+                    operands.value(count),
+                ];
+                let held = operands.arithmetic(&held);
+                assign(
+                    destination,
+                    held,
+                    &mut operands,
+                    &mut after,
+                    &mut writes,
+                    &mut stores,
+                );
+            }
+            Effect::X86CountBranch {
+                target, counter, ..
+            } => {
+                operands.register(counter);
+                if !blocks.contains_key(target) {
+                    operands.found.leaves("control leaves the function");
+                }
+            }
+            // A software interrupt may read any register it changes, so a
+            // stack address in one escapes and may be written through.
+            Effect::BoundedOpaque {
+                reason, registers, ..
+            } if reason.starts_with(crate::ir::X86_16_INTERRUPT) => {
+                for (index, root) in ROOTS.iter().enumerate() {
+                    if registers.iter().any(|register| register == root) {
+                        let held = operands.before.registers[index];
+                        operands.escape(held);
+                        after.hand_on(held, operands.found);
+                        after.registers[index] = Held::Other;
+                    }
+                }
+                after.forget_exposed();
+                after.loaded[0] = true;
+                after.dx.clear();
+            }
+            // A port or the interrupt flag: at most the register read
+            // from the port changes.
+            Effect::BoundedOpaque {
+                reason, registers, ..
+            } if crate::ir::x86_16_device(reason) => {
+                for (index, root) in ROOTS.iter().enumerate() {
+                    if registers.iter().any(|register| register == root) {
+                        let held = operands.before.registers[index];
+                        after.registers[index] = operands.arithmetic(&[held]);
                     }
                 }
             }
+            // A string instruction names the index registers it goes
+            // through: `si` to read, `di` to read or, where the effect
+            // writes memory, to store. How far it reaches is not known.
+            Effect::BoundedOpaque {
+                reason,
+                registers,
+                memory,
+                ..
+            } if reason.starts_with(crate::ir::X86_16_STRING) => {
+                let named = |index: usize| registers.iter().any(|name| name == ROOTS[index]);
+                for index in [SI, DI] {
+                    let held = operands.before.registers[index];
+                    if named(index) && held.is_stack_address() {
+                        operands
+                            .found
+                            .unknown("a string instruction goes through a stack address");
+                        after.overwritten |= *memory;
+                    }
+                }
+                // A source in the default segment.
+                if named(SI) && reason.contains("ds:si") && operands.before.loaded[0] {
+                    operands.found.loaded_access.get_or_insert(address);
+                }
+                if *memory {
+                    // STOS names no source: what it stores is `ax`.
+                    if !named(SI) {
+                        let held = operands.before.registers[AX];
+                        operands.escape(held);
+                        after.hand_on(held, operands.found);
+                    }
+                    after.forget_exposed();
+                }
+                for (index, root) in ROOTS.iter().enumerate() {
+                    if registers.iter().any(|name| name == root) {
+                        let held = operands.before.registers[index];
+                        after.registers[index] = if index == AX {
+                            Held::Loaded
+                        } else {
+                            operands.arithmetic(&[held])
+                        };
+                    }
+                }
+            }
+            // Flags are not followed.
+            Effect::X86FlagUpdate { .. } => {}
             Effect::Flags { left, right, .. } => {
                 operands.value(left);
                 operands.value(right);
+            }
+            Effect::X86WideMultiply {
+                multiplier,
+                bits,
+                registers,
+                ..
+            } => {
+                let held = [
+                    operands.value(multiplier),
+                    operands.register(&word(registers.accumulator())),
+                ];
+                let held = operands.arithmetic(&held);
+                writes.push((AX, held));
+                if *bits != 8 {
+                    writes.push((DX, held));
+                }
+            }
+            Effect::X86Divide {
+                divisor,
+                bits,
+                registers,
+                ..
+            } => {
+                let mut held = vec![
+                    operands.value(divisor),
+                    operands.register(&word(registers.accumulator())),
+                ];
+                if *bits != 8 {
+                    held.push(operands.register(&word(registers.data())));
+                }
+                let held = operands.arithmetic(&held);
+                writes.push((AX, held));
+                if *bits != 8 {
+                    writes.push((DX, held));
+                }
             }
             Effect::X86BitCount {
                 destination,
@@ -1243,7 +1407,14 @@ pub(crate) fn name_segment(effects: &mut [Effect], segment: &str) {
                 name_value(right, segment);
             }
             Effect::X86BitCount { source, .. } => name_value(source, segment),
+            Effect::X86RotateCarry {
+                destination, count, ..
+            } => {
+                name_location(destination, segment);
+                name_value(count, segment);
+            }
             Effect::X86Divide { divisor, .. } => name_value(divisor, segment),
+            Effect::X86WideMultiply { multiplier, .. } => name_value(multiplier, segment),
             Effect::Branch {
                 target: ControlTarget::Indirect { value },
                 ..
@@ -1333,15 +1504,11 @@ mod tests {
             effects: vec![effect],
             pe_import: None,
         };
-        let divide = Effect::X86Divide {
-            divisor: Value::Constant { value: 3, bits: 16 },
-            bits: 16,
-            signed: false,
-        };
+        let load = Effect::X86LoadAh;
         let blocks = [IrBlock {
             start: 0,
             instructions: vec![
-                instruction(0, divide),
+                instruction(0, load),
                 instruction(1, Effect::Return { stack_pop_bytes: 0 }),
             ],
             successors: Vec::new(),

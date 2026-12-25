@@ -8,7 +8,8 @@ use crate::ir::{
     Aarch64BtiTarget, Aarch64Condition, Aarch64VectorFloatOp, Arm32Condition, BinaryOp,
     CallConvention, ControlTarget, Effect, EffectiveAddress, FlagRule, FunctionIr, InstructionIr,
     IrBlock, LiftStatus, Location, PackedBinaryOp, RegisterSlice, SelectCondition, Value,
-    X86BitCountOp, X86BitUpdate, X86Flag, X86Repeat, X86StringOp, X86SystemOp, supports_schema,
+    X86BitCountOp, X86BitUpdate, X86Flag, X86Registers, X86Repeat, X86StringOp, X86SystemOp,
+    supports_schema,
 };
 use crate::pe_metadata::{PeImportTable, PeImportTarget};
 use crate::ssa::{
@@ -1009,7 +1010,8 @@ fn render_instructions(
                     divisor,
                     bits,
                     signed,
-                } => match expression.x86_divide(divisor, *bits, *signed) {
+                    registers,
+                } => match expression.x86_divide(divisor, *bits, *signed, *registers) {
                     Some(text) => text,
                     None => {
                         output.result.unknown(
@@ -1042,7 +1044,8 @@ fn render_instructions(
                     multiplier,
                     bits,
                     signed,
-                } => expression.x86_multiply(multiplier, *bits, *signed),
+                    registers,
+                } => expression.x86_multiply(multiplier, *bits, *signed, *registers),
                 Effect::X86Endbranch => "x86_endbranch64();".to_owned(),
                 Effect::Aarch64Float {
                     op,
@@ -1873,16 +1876,26 @@ impl Expression<'_> {
         }
     }
 
-    fn x86_multiply(&mut self, multiplier: &Value, bits: u16, signed: bool) -> String {
+    fn x86_multiply(
+        &mut self,
+        multiplier: &Value,
+        bits: u16,
+        signed: bool,
+        registers: X86Registers,
+    ) -> String {
         let results = match (bits, self.binding.writes.as_slice()) {
             (8, [rax, flags]) => format!("d{rax}, d{flags}"),
             (16 | 32 | 64, [rax, rdx, flags]) => format!("d{rax}, d{rdx}, d{flags}"),
             _ => return self.unknown_outputs(),
         };
-        let rax = self.read(&Variable::Register { root: "rax".into() });
+        let rax = self.read(&Variable::Register {
+            root: registers.accumulator().into(),
+        });
         let multiplier = self.value(multiplier);
-        let args = if bits == 16 {
-            let rdx = self.read(&Variable::Register { root: "rdx".into() });
+        let args = if registers.multiply_reads_data(bits) {
+            let rdx = self.read(&Variable::Register {
+                root: registers.data().into(),
+            });
             format!("{rax}, {rdx}, {multiplier}")
         } else {
             format!("{rax}, {multiplier}")
@@ -1968,7 +1981,13 @@ impl Expression<'_> {
         "unknown_effects();".to_owned()
     }
 
-    fn x86_divide(&mut self, divisor: &Value, bits: u16, signed: bool) -> Option<String> {
+    fn x86_divide(
+        &mut self,
+        divisor: &Value,
+        bits: u16,
+        signed: bool,
+        registers: X86Registers,
+    ) -> Option<String> {
         let (results, register_semantics) = match (bits, self.binding.writes.as_slice()) {
             (8, [rax, flags]) => (
                 format!("d{rax}, d{flags}"),
@@ -1988,10 +2007,20 @@ impl Expression<'_> {
             }
             _ => return None,
         };
-        let rax = self.read(&Variable::Register { root: "rax".into() });
+        // A 16-bit function has no wider registers to preserve.
+        let register_semantics = match registers {
+            X86Registers::X86_64 => register_semantics,
+            X86Registers::X86_16 if bits == 8 => "AX dividend. Quotient in AL and remainder in AH",
+            X86Registers::X86_16 => "DX:AX dividend. Quotient in AX and remainder in DX",
+        };
+        let rax = self.read(&Variable::Register {
+            root: registers.accumulator().into(),
+        });
         let mut arguments = vec![rax];
         if bits != 8 {
-            arguments.push(self.read(&Variable::Register { root: "rdx".into() }));
+            arguments.push(self.read(&Variable::Register {
+                root: registers.data().into(),
+            }));
         }
         arguments.push(self.value(divisor));
         let (sign, rounding) = if signed {

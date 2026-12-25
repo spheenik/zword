@@ -12,7 +12,8 @@ use crate::ir::{
     Aarch64Condition, Aarch64FloatFixedOp, Aarch64FloatOp, Aarch64PacOp, Aarch64RoundingMode,
     Aarch64SystemOp, BinaryOp, ControlTarget, Effect, EffectiveAddress, FlagRule, Location,
     PackedBinaryOp, RegisterName, RegisterSlice, SelectCondition, Value, X86BitCountOp,
-    X86BitUpdate, X86Flag, X86FloatOp, X86Repeat, X86StringOp, X86SystemOp, register_root_bits,
+    X86BitUpdate, X86Flag, X86FloatOp, X86Registers, X86Repeat, X86StringOp, X86SystemOp,
+    register_root_bits,
 };
 
 use super::memory::{Access, Memory, MemoryError};
@@ -938,12 +939,14 @@ impl<'m, 'r, 'a> Exec<'m, 'r, 'a> {
                 divisor,
                 bits,
                 signed: is_signed,
-            } => self.divide(divisor, *bits, *is_signed)?,
+                registers,
+            } => self.divide(divisor, *bits, *is_signed, *registers)?,
             Effect::X86WideMultiply {
                 multiplier,
                 bits,
                 signed: is_signed,
-            } => self.wide_multiply(multiplier, *bits, *is_signed)?,
+                registers,
+            } => self.wide_multiply(multiplier, *bits, *is_signed, *registers)?,
             Effect::X86BitTest {
                 target,
                 index,
@@ -1412,13 +1415,19 @@ impl<'m, 'r, 'a> Exec<'m, 'r, 'a> {
         };
     }
 
-    fn divide(&mut self, divisor: &Value, bits: u16, is_signed: bool) -> Result<(), Stop> {
+    fn divide(
+        &mut self,
+        divisor: &Value,
+        bits: u16,
+        is_signed: bool,
+        registers: X86Registers,
+    ) -> Result<(), Stop> {
         let divisor = self.value(divisor)? & mask(bits);
         if divisor == 0 {
             return Err(Stop::Trap("divide error (#DE): zero divisor".to_owned()));
         }
-        let rax = self.machine.register("rax");
-        let rdx = self.machine.register("rdx");
+        let rax = self.machine.register(registers.accumulator());
+        let rdx = self.machine.register(registers.data());
         let dividend: u128 = if bits == 8 {
             rax & 0xffff
         } else if bits == 64 {
@@ -1484,7 +1493,7 @@ impl<'m, 'r, 'a> Exec<'m, 'r, 'a> {
         match bits {
             8 => {
                 self.pending.push(Pending::Register {
-                    root: RegisterName::new("rax"),
+                    root: RegisterName::new(registers.accumulator()),
                     low: 0,
                     bits: 16,
                     value: quotient | (remainder << 8),
@@ -1493,7 +1502,10 @@ impl<'m, 'r, 'a> Exec<'m, 'r, 'a> {
             }
             _ => {
                 let zero_upper = bits == 32;
-                for (root, value) in [("rax", quotient), ("rdx", remainder)] {
+                for (root, value) in [
+                    (registers.accumulator(), quotient),
+                    (registers.data(), remainder),
+                ] {
                     self.pending.push(Pending::Register {
                         root: RegisterName::new(root),
                         low: 0,
@@ -1516,9 +1528,10 @@ impl<'m, 'r, 'a> Exec<'m, 'r, 'a> {
         multiplier: &Value,
         bits: u16,
         is_signed: bool,
+        registers: X86Registers,
     ) -> Result<(), Stop> {
         let source = self.value(multiplier)? & mask(bits);
-        let accumulator = self.machine.register("rax") & mask(bits);
+        let accumulator = self.machine.register(registers.accumulator()) & mask(bits);
         let (low, high, overflow) = if is_signed {
             let product = signed(accumulator, bits) * signed(source, bits);
             let low = product as u128 & mask(bits);
@@ -1531,7 +1544,7 @@ impl<'m, 'r, 'a> Exec<'m, 'r, 'a> {
         };
         match bits {
             8 => self.pending.push(Pending::Register {
-                root: RegisterName::new("rax"),
+                root: RegisterName::new(registers.accumulator()),
                 low: 0,
                 bits: 16,
                 value: low | (high << 8),
@@ -1539,7 +1552,7 @@ impl<'m, 'r, 'a> Exec<'m, 'r, 'a> {
             }),
             _ => {
                 let zero_upper = bits == 32;
-                for (root, value) in [("rax", low), ("rdx", high)] {
+                for (root, value) in [(registers.accumulator(), low), (registers.data(), high)] {
                     self.pending.push(Pending::Register {
                         root: RegisterName::new(root),
                         low: 0,

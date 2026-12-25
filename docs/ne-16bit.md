@@ -75,11 +75,43 @@ pointer, the way a PE call goes through its IAT slot. The pseudocode names it
 like a PE import (`KERNEL_ordinal_91`, or the function's name) with the
 provenance comment `/* NE import "KERNEL.91" via relocated far pointer ... */`.
 
+From semantic profile bit 89 the lift also covers, with the effects of x86-64
+where they exist:
+
+- `les` and `lds`: both words are read before either register is written.
+- `mul`, `div`, `idiv` and the one-operand `imul`, on `ax` or `dx:ax`. A
+  multiply or divide by a register prints as a C operator where C computes it
+  exactly. A memory operand of the others is not shown.
+- `rol`, `ror`, `rcl`, `rcr`, with counts masked to 5 bits as from the 80186
+  on; an 8086 does not mask. A shift or rotate of memory by `cl` stays
+  unsupported.
+- `clc`, `stc`, `cmc`, `cld`, `std`, `xchg` with memory and `xlatb`.
+- `loop`, `loope`, `loopne` and `jcxz`, counting in `cx`.
+
+Some instructions are bounded instead: each shows as an opaque statement that
+says which it is, and leaves the function partial.
+
+- `int n`: `ax`, `bx`, `cx`, `dx`, `si`, `di`, `ds`, `es`, the flags and
+  memory are unknown after it. `sp`, `bp` and `ss` are assumed to be kept,
+  as DOS and BIOS services keep them, and the header says so. A stack address
+  in one of the registers escapes. `int 25h`, `26h` and `34h` to `3Fh` stay
+  unsupported.
+- `in`, `out`, `sti` and `cli`: memory is unknown, and after `in` so is `ax`.
+- `movs`, `stos`, `lods`, `scas` and `cmps`, also with `rep`, `repe` and
+  `repne`: the index registers, `cx` under a repeat prefix, `ax` for `lods`,
+  the flags for `scas` and `cmps` and memory for `movs` and `stos` are
+  unknown. Where `si` or `di` holds a stack address, the parameter list is
+  unknown. A source in `ss` stays unsupported.
+
+An opaque statement names no inputs, so a register set up only for it, such as
+the service number in `ah` or the count of a `rep`, can be missing from the
+text.
+
 Left unsupported, each as an explicit opaque effect: `iret`, far transfers
-without a relocation record, indirect far transfers, string instructions and
-`rep`/`lock` prefixes, `int`, `in`/`out`, `jcxz`/`loop`, `les`/`lds`,
-`mul`/`div`/`idiv`, rotates, `enter`, flag and interrupt-control instructions,
-x87, and any instruction that uses a 32-bit register or 32-bit addressing.
+without a relocation record, indirect far transfers, `ins`/`outs`, `lock`
+prefixes, `lahf`/`sahf`, `enter`, x87, and any instruction that uses a 32-bit
+register or 32-bit addressing. Without bit 89, everything in the two lists
+above is unsupported too.
 
 ## Stack frames and parameters
 

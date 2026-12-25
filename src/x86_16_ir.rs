@@ -14,8 +14,8 @@ use iced_x86::{
 use super::{
     BinaryOp, ControlTarget, Effect, EffectiveAddress, EffectiveAddressParts, FlagRule,
     InstructionIr, LiftStatus, Location, RegisterSlice, SelectCondition, Value, X86_16Call,
-    X86BitCountOp, binary, binary_constant, decode_hex_into, location_bits, opaque,
-    operand_immediate, read, unsupported, x86_core,
+    X86BitCountOp, X86Registers, X86StringOp, binary, binary_constant, decode_hex_into,
+    location_bits, opaque, operand_immediate, read, unsupported, x86_core,
 };
 use crate::analysis::InstructionRecord;
 
@@ -170,6 +170,11 @@ fn lift(
     instruction: &Instruction,
     roots: Roots,
 ) -> (LiftStatus, Vec<Effect>) {
+    if roots.frames
+        && let Some(effect) = string(instruction, roots)
+    {
+        return (LiftStatus::Partial, vec![effect]);
+    }
     if instruction.has_lock_prefix()
         || instruction.has_rep_prefix()
         || instruction.has_repne_prefix()
@@ -223,6 +228,20 @@ fn lift(
                     target,
                     condition: None,
                 }],
+            );
+        }
+        // LOOPE and LOOPNE have a condition code of their own, so these
+        // come before the conditional jumps.
+        FlowControl::ConditionalBranch if roots.frames && counted_branch(instruction).is_some() => {
+            let (decrement, zero_flag) = counted_branch(instruction).expect("a counted branch");
+            return (
+                LiftStatus::Exact,
+                x86_core::count_branch(
+                    roots.full("cx"),
+                    decrement,
+                    zero_flag,
+                    direct_address(record, instruction),
+                ),
             );
         }
         FlowControl::ConditionalBranch
@@ -301,6 +320,15 @@ fn lift(
                 ],
             );
         }
+        FlowControl::Interrupt if roots.frames && instruction.code() == Code::Int_imm8 => {
+            let number = instruction.immediate8();
+            // INT 25h and 26h return with the flags still on the stack, and
+            // 34h to 3Fh stand for x87 instructions, whose bytes follow.
+            if matches!(number, 0x25 | 0x26 | 0x34..=0x3f) {
+                return unsupported("control flow form is not modeled for 16-bit x86");
+            }
+            return (LiftStatus::Partial, vec![interrupt(number, roots)]);
+        }
         FlowControl::Return => {
             let stack_pop_bytes = match instruction.code() {
                 Code::Retnw => 0,
@@ -322,6 +350,12 @@ fn lift(
         }
         FlowControl::Next => {}
         _ => return unsupported("control flow form is not modeled for 16-bit x86"),
+    }
+
+    if roots.frames
+        && let Some(effect) = device(instruction, roots)
+    {
+        return (LiftStatus::Partial, vec![effect]);
     }
 
     let effects = match instruction.mnemonic() {
@@ -350,6 +384,109 @@ fn lift(
         }
         None => unsupported("instruction or operand form is not modeled for 16-bit x86"),
     }
+}
+
+/// What INT `number` may change. The code it runs is not analysed; DOS and
+/// BIOS services hand the stack and `bp` back as they found them, which is
+/// assumed.
+fn interrupt(number: u8, roots: Roots) -> Effect {
+    Effect::BoundedOpaque {
+        reason: crate::ir::x86_16_interrupt(number),
+        registers: ["ax", "bx", "cx", "dx", "si", "di", "ds", "es"]
+            .into_iter()
+            .map(|name| roots.name(name).to_owned())
+            .collect(),
+        segment_bases: vec!["ds".to_owned(), "es".to_owned()],
+        flags: true,
+        direction_flag: true,
+        memory: true,
+    }
+}
+
+/// What IN, OUT, STI and CLI may change. What a device or an interrupt
+/// handler does is outside the model: memory is unknown after each, and IN
+/// hands back an unknown value in `ax`.
+fn device(instruction: &Instruction, roots: Roots) -> Option<Effect> {
+    let port = |operand| {
+        if instruction.op_kind(operand) == OpKind::Immediate8 {
+            format!("port {:#04x}", instruction.immediate8())
+        } else {
+            "port dx".to_owned()
+        }
+    };
+    let (reason, written) = match instruction.mnemonic() {
+        Mnemonic::In => (format!("{} is read", port(1)), Some("ax")),
+        Mnemonic::Out => (format!("{} is written", port(0)), None),
+        Mnemonic::Sti => ("interrupts are enabled".to_owned(), None),
+        Mnemonic::Cli => ("interrupts are disabled".to_owned(), None),
+        _ => return None,
+    };
+    Some(Effect::BoundedOpaque {
+        reason,
+        registers: written
+            .map(|name| roots.name(name).to_owned())
+            .into_iter()
+            .collect(),
+        segment_bases: Vec::new(),
+        flags: false,
+        direction_flag: false,
+        memory: true,
+    })
+}
+
+/// What MOVS, STOS, LODS, SCAS and CMPS may change, with or without a
+/// repeat prefix. `X86String` addresses flat memory with 64-bit registers,
+/// so these are bounded: the registers named move on or are loaded, MOVS and
+/// STOS write memory through `es:di`, and CMPS and SCAS set the flags.
+fn string(instruction: &Instruction, roots: Roots) -> Option<Effect> {
+    let (op, element_bits) = x86_core::string_operation(instruction.code())?;
+    let sixteen_bit = (0..instruction.op_count()).all(|operand| {
+        matches!(
+            instruction.op_kind(operand),
+            OpKind::Register | OpKind::MemorySegSI | OpKind::MemoryESDI
+        )
+    });
+    if element_bits > 16 || !sixteen_bit || instruction.has_lock_prefix() {
+        return None;
+    }
+    let repeated = instruction.has_rep_prefix() || instruction.has_repne_prefix();
+    let prefix = match (instruction.has_rep_prefix(), instruction.has_repne_prefix()) {
+        (false, false) => "",
+        (true, false) if op.compares() => "repe ",
+        (true, false) => "rep ",
+        (false, true) if op.compares() => "repne ",
+        // REPNE is reserved for moves, stores and loads.
+        _ => return None,
+    };
+    let source = match instruction.segment_prefix() {
+        Register::CS => "cs",
+        Register::ES => "es",
+        // A source in the stack segment may be a word of the frame.
+        Register::SS => return None,
+        Register::FS => "fs",
+        Register::GS => "gs",
+        _ => "ds",
+    };
+    let (access, names): (_, &[_]) = match op {
+        X86StringOp::Move => (format!("copies {source}:si to es:di"), &["si", "di"]),
+        X86StringOp::Store => ("stores at es:di".to_owned(), &["di"]),
+        X86StringOp::Load => (format!("loads from {source}:si"), &["ax", "si"]),
+        X86StringOp::Scan => ("compares with es:di".to_owned(), &["di"]),
+        X86StringOp::Compare => (format!("compares {source}:si with es:di"), &["si", "di"]),
+    };
+    let mnemonic = format!("{:?}", instruction.mnemonic()).to_lowercase();
+    Some(Effect::BoundedOpaque {
+        reason: format!("{}{prefix}{mnemonic} {access}", crate::ir::X86_16_STRING),
+        registers: names
+            .iter()
+            .chain(repeated.then_some(&"cx"))
+            .map(|name| roots.name(name).to_owned())
+            .collect(),
+        segment_bases: Vec::new(),
+        flags: op.compares(),
+        direction_flag: false,
+        memory: matches!(op, X86StringOp::Move | X86StringOp::Store),
+    })
 }
 
 /// A write to a segment register changes its segment's base to one the IR
@@ -386,12 +523,25 @@ fn lift_integer(operands: Operands<'_>) -> Option<Vec<Effect>> {
     match instruction.mnemonic() {
         Adc => lift_with_carry(operands, BinaryOp::Add, FlagRule::X86AddCarry),
         Sbb => lift_with_carry(operands, BinaryOp::Subtract, FlagRule::X86SubtractBorrow),
+        Rol if operands.roots.frames => lift_rotate(operands, BinaryOp::RotateLeft),
+        Ror if operands.roots.frames => lift_rotate(operands, BinaryOp::RotateRight),
+        Rcl if operands.roots.frames => lift_rotate_carry(operands, true),
+        Rcr if operands.roots.frames => lift_rotate_carry(operands, false),
+        Clc | Stc | Cmc | Cld | Std if operands.roots.frames => {
+            x86_core::flag_update(instruction.mnemonic())
+        }
         Shl | Sal => lift_shift(operands, BinaryOp::X86ShiftLeft),
         Shr => lift_shift(operands, BinaryOp::X86ShiftRight),
         Sar => lift_shift(operands, BinaryOp::X86ShiftArithmeticRight),
         Inc | Dec | Neg | Not => lift_unary(operands),
+        Imul if operands.roots.frames && instruction.op_count() == 1 => {
+            lift_wide_arithmetic(operands)
+        }
         Imul => lift_imul(operands),
+        Mul | Div | Idiv if operands.roots.frames => lift_wide_arithmetic(operands),
+        Les | Lds if operands.roots.frames => lift_far_load(operands),
         Xchg => lift_xchg(operands),
+        Xlatb if operands.roots.frames => lift_table_lookup(operands),
         Bsf | Bsr => lift_bit_scan(operands),
         Cbw => lift_sign_extension(operands.roots, Register::AL, Register::AX),
         Cwd => lift_sign_extension(operands.roots, Register::AX, Register::DX),
@@ -409,7 +559,9 @@ fn lift_with_carry(operands: Operands<'_>, op: BinaryOp, rule: FlagRule) -> Opti
     Some(x86_core::carry_arithmetic(destination, right, op, rule))
 }
 
-fn lift_shift(operands: Operands<'_>, op: BinaryOp) -> Option<Vec<Effect>> {
+/// The destination of a shift or rotate, its count, and the count's value
+/// where it is a constant, masked to 5 bits as from the 80186 on.
+fn counted(operands: Operands<'_>) -> Option<(Location, Value, Option<u64>)> {
     let destination = operands.location(0)?;
     let count = operands.value(1, 8)?;
     let constant_count = match &count {
@@ -421,6 +573,27 @@ fn lift_shift(operands: Operands<'_>, op: BinaryOp) -> Option<Vec<Effect>> {
     if is_memory && constant_count.is_none_or(|count| count == 0) {
         return None;
     }
+    Some((destination, count, constant_count))
+}
+
+fn lift_rotate(operands: Operands<'_>, op: BinaryOp) -> Option<Vec<Effect>> {
+    let (destination, count, constant) = counted(operands)?;
+    Some(x86_core::rotate(destination, op, count, constant))
+}
+
+fn lift_rotate_carry(operands: Operands<'_>, left: bool) -> Option<Vec<Effect>> {
+    let (destination, count, _) = counted(operands)?;
+    let bits = location_bits(&destination);
+    Some(vec![Effect::X86RotateCarry {
+        destination,
+        count,
+        left,
+        bits,
+    }])
+}
+
+fn lift_shift(operands: Operands<'_>, op: BinaryOp) -> Option<Vec<Effect>> {
+    let (destination, count, constant_count) = counted(operands)?;
     if constant_count == Some(0) {
         return Some(vec![Effect::Nop]);
     }
@@ -484,16 +657,93 @@ fn lift_imul(operands: Operands<'_>) -> Option<Vec<Effect>> {
     ))
 }
 
+/// MUL, one-operand IMUL, DIV or IDIV, on AL, AX or DX:AX.
+fn lift_wide_arithmetic(operands: Operands<'_>) -> Option<Vec<Effect>> {
+    let source = operands.location(0)?;
+    let bits = location_bits(&source);
+    if !matches!(bits, 8 | 16) {
+        return None;
+    }
+    let value = read(source);
+    let registers = X86Registers::X86_16;
+    let mnemonic = operands.instruction.mnemonic();
+    let signed = matches!(mnemonic, Mnemonic::Imul | Mnemonic::Idiv);
+    Some(vec![
+        if matches!(mnemonic, Mnemonic::Mul | Mnemonic::Imul) {
+            Effect::X86WideMultiply {
+                multiplier: value,
+                bits,
+                signed,
+                registers,
+            }
+        } else {
+            Effect::X86Divide {
+                divisor: value,
+                bits,
+                signed,
+                registers,
+            }
+        },
+    ])
+}
+
+/// LES or LDS: the register is loaded from the word the operand names and
+/// `es` or `ds` from the word after it, both as they were before the
+/// instruction.
+fn lift_far_load(operands: Operands<'_>) -> Option<Vec<Effect>> {
+    let destination @ Location::Register { .. } = operands.location(0)? else {
+        return None;
+    };
+    let Location::Memory { address, bits: 32 } = operands.location(1)? else {
+        return None;
+    };
+    if location_bits(&destination) != 16 {
+        return None;
+    }
+    let segment = if operands.instruction.mnemonic() == Mnemonic::Les {
+        "es"
+    } else {
+        "ds"
+    };
+    let mut selector = address.clone();
+    // The second word's offset wraps in the segment.
+    match &mut selector.absolute {
+        Some(offset) => *offset = (*offset + 2) & 0xffff,
+        None => selector.displacement += 2,
+    }
+    let word = |address| read(Location::Memory { address, bits: 16 });
+    Some(vec![
+        write(destination, word(address)),
+        write(
+            Location::Register {
+                slice: operands.roots.full(segment),
+            },
+            word(selector),
+        ),
+    ])
+}
+
+/// XLATB: AL becomes the byte at `bx + al`.
+fn lift_table_lookup(operands: Operands<'_>) -> Option<Vec<Effect>> {
+    let destination = Location::Register {
+        slice: register_slice(operands.roots, Register::AL)?,
+    };
+    Some(vec![write(destination, read(operands.location(0)?))])
+}
+
 fn lift_xchg(operands: Operands<'_>) -> Option<Vec<Effect>> {
     let first = operands.location(0)?;
     let second = operands.location(1)?;
-    let (Location::Register { slice: left }, Location::Register { slice: right }) =
-        (&first, &second)
-    else {
-        // The memory form is implicitly locked.
+    // The memory form is outside the model without frames.
+    if !operands.roots.frames
+        && !matches!(
+            (&first, &second),
+            (Location::Register { .. }, Location::Register { .. })
+        )
+    {
         return None;
-    };
-    Some(x86_core::exchange_registers(left.clone(), right.clone()))
+    }
+    x86_core::exchange(first, second)
 }
 
 fn lift_bit_scan(operands: Operands<'_>) -> Option<Vec<Effect>> {
@@ -733,15 +983,31 @@ fn write(destination: Location, value: Value) -> Effect {
     }
 }
 
+/// Whether a branch that counts in CX decrements it, and the ZF it also
+/// needs: LOOP, LOOPE, LOOPNE and JCXZ.
+fn counted_branch(instruction: &Instruction) -> Option<(bool, Option<bool>)> {
+    match instruction.code() {
+        Code::Jcxz_rel8_16 => Some((false, None)),
+        Code::Loop_rel8_16_CX => Some((true, None)),
+        Code::Loope_rel8_16_CX => Some((true, Some(true))),
+        Code::Loopne_rel8_16_CX => Some((true, Some(false))),
+        _ => None,
+    }
+}
+
 /// The direct target of a 16-bit near branch. The analysis traversal wraps
 /// the same target into the instruction's 64 KiB segment window, so the
 /// graph and the IR agree on where the branch goes.
 fn direct_target(record: &InstructionRecord, instruction: &Instruction) -> ControlTarget {
+    ControlTarget::Direct {
+        address: direct_address(record, instruction),
+    }
+}
+
+fn direct_address(record: &InstructionRecord, instruction: &Instruction) -> u64 {
     let base = record.address & !0xffff;
     let target = instruction.near_branch_target();
-    ControlTarget::Direct {
-        address: base | (target.wrapping_sub(base) & 0xffff),
-    }
+    base | (target.wrapping_sub(base) & 0xffff)
 }
 
 #[derive(Clone, Copy)]
@@ -902,6 +1168,9 @@ fn register_slice(roots: Roots, register: Register) -> Option<RegisterSlice> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::analysis::{AnalysisStatus, BoundaryConfidence};
+    use crate::decompile::eval::{Machine, run_ir};
+    use crate::ir::{FunctionIr, IrBlock};
     use crate::pe_import_calls::PeImportTransfer;
 
     fn lift_hex(bytes: &str) -> InstructionIr {
@@ -1293,5 +1562,237 @@ mod tests {
         // A record that names another place is not used.
         let wrong = lift_at(0x1_0020, "9affff0000", Some(transfer(&import)));
         assert_eq!(wrong.status, LiftStatus::Opaque);
+    }
+
+    /// The state after the instructions `code` run in turn under the frames
+    /// profile, each one exact.
+    fn run(code: &[&str]) -> Machine {
+        let instructions = code
+            .iter()
+            .enumerate()
+            .map(|(index, bytes)| {
+                let mut instruction = lift_under(bytes, true);
+                assert_eq!(instruction.status, LiftStatus::Exact, "{bytes}");
+                instruction.address = 0x10000 + 0x10 * index as u64;
+                instruction
+            })
+            .collect();
+        let ir = FunctionIr {
+            schema_version: crate::ir::IR_SCHEMA_VERSION,
+            source_schema_version: 0,
+            entry: 0x10000,
+            status: AnalysisStatus::Complete,
+            boundary_confidence: BoundaryConfidence::Verified,
+            blocks: vec![IrBlock {
+                start: 0x10000,
+                successors: Vec::new(),
+                instructions,
+            }],
+            exact_count: code.len(),
+            partial_count: 0,
+            opaque_count: 0,
+            lift_coverage: Vec::new(),
+            x86_16_call: None,
+        };
+        run_ir(&ir, 7, 4).unwrap().machine
+    }
+
+    /// The value of the 16-bit register `name`.
+    fn word(machine: &Machine, name: &'static str) -> u128 {
+        machine.register(Roots { frames: true }.name(name)).unwrap()
+    }
+
+    #[test]
+    fn a_far_load_reads_both_words_before_it_writes() {
+        // mov word [0x100], 0x200; mov word [0x102], 0x3000; mov bx, 0x100;
+        // les bx, [bx]
+        let machine = run(&["c70600010002", "c70602010030", "bb0001", "c41f"]);
+        assert_eq!(word(&machine, "bx"), 0x200);
+        assert_eq!(word(&machine, "es"), 0x3000);
+        // The same words through lds si, [0x100].
+        let machine = run(&["c70600010002", "c70602010030", "c5360001"]);
+        assert_eq!(word(&machine, "si"), 0x200);
+        assert_eq!(word(&machine, "ds"), 0x3000);
+        // The offset of the second word wraps: les ax, [0xfffe]
+        let machine = run(&["c706feff3412", "c70600007856", "c406feff"]);
+        assert_eq!(word(&machine, "ax"), 0x1234);
+        assert_eq!(word(&machine, "es"), 0x5678);
+    }
+
+    #[test]
+    fn a_multiply_fills_ax_and_dx_and_a_divide_reads_them() {
+        let registers = |code: &[&str]| {
+            let machine = run(code);
+            (word(&machine, "ax"), word(&machine, "dx"))
+        };
+        // mov ax, 0x1234; mov bx, 0x100; mul bx
+        assert_eq!(registers(&["b83412", "bb0001", "f7e3"]), (0x3400, 0x12));
+        // mov ax, -2; mov bx, 3; imul bx
+        assert_eq!(registers(&["b8feff", "bb0300", "f7eb"]), (0xfffa, 0xffff));
+        // mov dx, 9; mov ax, 0x1210; mov bl, 0x10; mul bl: AL alone by BL
+        assert_eq!(registers(&["ba0900", "b81012", "b310", "f6e3"]), (0x100, 9));
+        // mov ax, 0x12ff; mov bl, 2; imul bl
+        assert_eq!(registers(&["b8ff12", "b302", "f6eb"]).0, 0xfffe);
+        // mov dx, 1; mov ax, 5; mov bx, 0x10; div bx
+        assert_eq!(
+            registers(&["ba0100", "b80500", "bb1000", "f7f3"]),
+            (0x1000, 5)
+        );
+        // mov ax, -7; cwd; mov bx, 2; idiv bx: toward zero
+        assert_eq!(
+            registers(&["b8f9ff", "99", "bb0200", "f7fb"]),
+            (0xfffd, 0xffff)
+        );
+        // mov ax, 0x107; mov bl, 0x10; div bl: quotient AL, remainder AH
+        assert_eq!(registers(&["b80701", "b310", "f6f3"]).0, 0x0710);
+        // mov ax, -7; mov bl, 2; idiv bl
+        assert_eq!(registers(&["b8f9ff", "b302", "f6fb"]).0, 0xfffd);
+        // mov word [0x100], 3; mov ax, 7; mul word [0x100]
+        assert_eq!(registers(&["c70600010300", "b80700", "f7260001"]), (21, 0));
+    }
+
+    #[test]
+    fn rotates_the_carry_flag_and_a_memory_exchange_move_the_bits() {
+        let ax = |code: &[&str]| word(&run(code), "ax");
+        // mov ax, 0x8001; rol ax, 1
+        assert_eq!(ax(&["b80180", "d1c0"]), 0x0003);
+        // mov ax, 0x8001; ror ax, 4
+        assert_eq!(ax(&["b80180", "c1c804"]), 0x1800);
+        // mov ax, 0x1281; mov cl, 9; rol al, cl: AL alone, by 9 mod 8
+        assert_eq!(ax(&["b88112", "b109", "d2c0"]), 0x1203);
+        // stc; mov ax, 0x8000; rcl ax, 1
+        assert_eq!(ax(&["f9", "b80080", "d1d0"]), 0x0001);
+        // clc; mov ax, 1; rcr ax, 1; rcr ax, 1: the bit returns on top
+        assert_eq!(ax(&["f8", "b80100", "d1d8", "d1d8"]), 0x8000);
+        // clc; cmc; mov ax, 0; adc ax, 0
+        assert_eq!(ax(&["f8", "f5", "b80000", "83d000"]), 1);
+        // mov word [0x100], 0x1111; mov ax, 0x2222; xchg [0x100], ax
+        let machine = run(&["c70600011111", "b82222", "87060001"]);
+        assert_eq!(word(&machine, "ax"), 0x1111);
+        let machine = run(&["c70600011111", "b82222", "87060001", "8b1e0001"]);
+        assert_eq!(word(&machine, "bx"), 0x2222);
+    }
+
+    #[test]
+    fn a_loop_counts_cx_down_and_jcxz_tests_it() {
+        let taken = |code: &str, cx: &str| {
+            let record = lift_under(code, true);
+            assert_eq!(record.status, LiftStatus::Exact);
+            let Some(Effect::X86CountBranch {
+                target, counter, ..
+            }) = record.effects.last()
+            else {
+                panic!("{:?}", record.effects);
+            };
+            assert_eq!(counter.root, "x86_16_cx");
+            let count = run(&[cx, code]);
+            (*target, word(&count, "cx"))
+        };
+        // mov cx, 3; loop $+0x12
+        assert_eq!(taken("e210", "b90300"), (0x10022, 2));
+        // mov cx, 0; loope: the count wraps
+        assert_eq!(taken("e110", "b90000").1, 0xffff);
+        // jcxz leaves cx alone
+        assert_eq!(taken("e310", "b90500").1, 5);
+    }
+
+    #[test]
+    fn xlatb_loads_through_bx_and_al() {
+        // mov word [0x102], 0xabcd; mov bx, 0x100; mov ax, 0x1203; xlatb
+        let machine = run(&["c7060201cdab", "bb0001", "b80312", "d7"]);
+        assert_eq!(word(&machine, "ax"), 0x12ab);
+        // AL is not sign-extended: mov word [0x182], 0xabcd; al = 0x83.
+        let machine = run(&["c7068201cdab", "bb0001", "b88312", "d7"]);
+        assert_eq!(word(&machine, "ax"), 0x12ab);
+    }
+
+    #[test]
+    fn a_table_lookup_takes_a_segment_override() {
+        let lifted = lift_under("26d7", true);
+        assert!(
+            format!("{:?}", lifted.effects).contains("\"es\""),
+            "{:?}",
+            lifted.effects
+        );
+    }
+
+    #[test]
+    fn ports_and_the_interrupt_flag_are_bounded() {
+        for (bytes, reason, registers) in [
+            ("e461", "port 0x61 is read", 1),
+            ("ee", "port dx is written", 0),
+            ("fa", "interrupts are disabled", 0),
+            ("fb", "interrupts are enabled", 0),
+        ] {
+            let lifted = lift_under(bytes, true);
+            assert_eq!(lifted.status, LiftStatus::Partial, "{bytes}");
+            let [
+                Effect::BoundedOpaque {
+                    reason: given,
+                    registers: written,
+                    ..
+                },
+            ] = lifted.effects.as_slice()
+            else {
+                panic!("{:?}", lifted.effects);
+            };
+            assert_eq!((given.as_str(), written.len()), (reason, registers));
+            assert_eq!(lift_hex(bytes).status, LiftStatus::Opaque, "{bytes}");
+        }
+    }
+
+    #[test]
+    fn string_instructions_name_what_they_change() {
+        for (bytes, reason, registers, memory) in [
+            (
+                "f3a5",
+                "string instruction rep movsw copies ds:si to es:di",
+                &["x86_16_si", "x86_16_di", "x86_16_cx"][..],
+                true,
+            ),
+            (
+                "aa",
+                "string instruction stosb stores at es:di",
+                &["x86_16_di"],
+                true,
+            ),
+            (
+                "26ac",
+                "string instruction lodsb loads from es:si",
+                &["x86_16_ax", "x86_16_si"],
+                false,
+            ),
+            (
+                "f2ae",
+                "string instruction repne scasb compares with es:di",
+                &["x86_16_di", "x86_16_cx"],
+                false,
+            ),
+            (
+                "a6",
+                "string instruction cmpsb compares ds:si with es:di",
+                &["x86_16_si", "x86_16_di"],
+                false,
+            ),
+        ] {
+            let lifted = lift_under(bytes, true);
+            assert_eq!(lifted.status, LiftStatus::Partial, "{bytes}");
+            let [
+                Effect::BoundedOpaque {
+                    reason: given,
+                    registers: written,
+                    memory: writes,
+                    ..
+                },
+            ] = lifted.effects.as_slice()
+            else {
+                panic!("{:?}", lifted.effects);
+            };
+            assert_eq!((given.as_str(), *writes), (reason, memory));
+            assert_eq!(written, registers);
+            assert_eq!(lift_hex(bytes).status, LiftStatus::Opaque, "{bytes}");
+        }
+        // LODSB from the stack segment.
+        assert_eq!(lift_under("36ac", true).status, LiftStatus::Opaque);
     }
 }

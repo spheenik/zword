@@ -431,14 +431,33 @@ pub(crate) fn signed_literal(constant: u128, bits: u16) -> ShortText {
 /// width, and whether the instruction also reads RDX implicitly: DX:AX,
 /// EDX:EAX and RDX:RAX are a divide's dividend; a multiply reads only the
 /// accumulator, but at 16 bits it keeps the upper bits of RDX it writes.
-fn wide_operand(effect: &Effect) -> Option<(&IrValue, u16, bool)> {
-    match effect {
+/// The last part names the accumulator and, where it is read, RDX.
+fn wide_operand(effect: &Effect) -> Option<(&IrValue, u16, [Option<&'static str>; 2])> {
+    let (source, bits, reads_data, registers) = match effect {
         Effect::X86WideMultiply {
-            multiplier, bits, ..
-        } => Some((multiplier, *bits, *bits == 16)),
-        Effect::X86Divide { divisor, bits, .. } => Some((divisor, *bits, *bits != 8)),
-        _ => None,
-    }
+            multiplier,
+            bits,
+            registers,
+            ..
+        } => (
+            multiplier,
+            *bits,
+            registers.multiply_reads_data(*bits),
+            registers,
+        ),
+        Effect::X86Divide {
+            divisor,
+            bits,
+            registers,
+            ..
+        } => (divisor, *bits, *bits != 8, registers),
+        _ => return None,
+    };
+    let implicit = [
+        Some(registers.accumulator()),
+        reads_data.then(|| registers.data()),
+    ];
+    Some((source, bits, implicit))
 }
 
 /// A short name for an operation from the scalar fields of its serialized
@@ -449,8 +468,12 @@ fn label<T: Serialize>(value: &T) -> String {
         if let Some(serde_json::Value::String(kind)) = map.get("kind") {
             text.push_str(kind);
         }
-        let mut fields: Vec<(&String, &serde_json::Value)> =
-            map.iter().filter(|(key, _)| *key != "kind").collect();
+        // `registers` says whose implicit registers, which the arguments
+        // and results name.
+        let mut fields: Vec<(&String, &serde_json::Value)> = map
+            .iter()
+            .filter(|(key, _)| *key != "kind" && *key != "registers")
+            .collect();
         fields.sort_by_key(|(key, _)| *key);
         for (key, field) in fields {
             match field {
@@ -4643,7 +4666,7 @@ impl Printer<'_> {
                 first = false;
             }
         } else if self.explicit_operands
-            && let Some((source, bits, reads_rdx)) = wide_operand(effect.as_ref())
+            && let Some((source, bits, implicit)) = wide_operand(effect.as_ref())
         {
             // An x86 one-operand multiply or divide: the registers the
             // instruction reads implicitly by name (RAX, and RDX where it
@@ -4658,10 +4681,14 @@ impl Printer<'_> {
                 if function.value(arg).class == Class::Mem {
                     continue;
                 }
-                let name = function.var_name(var);
-                if !(name == "rax" || (reads_rdx && name == "rdx")) {
+                if !implicit
+                    .iter()
+                    .flatten()
+                    .any(|root| function.var_is(var, root))
+                {
                     continue;
                 }
+                let name = function.var_name(var);
                 if !std::mem::replace(&mut first, false) {
                     line.text.push_str(", ");
                 }
@@ -8637,6 +8664,14 @@ impl Printer<'_> {
         ) && !self.summary.params.is_empty()
         {
             parts.push(super::x86_16_params::ASSUMPTION.to_owned());
+        }
+        if self
+            .function
+            .symbols
+            .iter()
+            .any(|reason| reason.starts_with(crate::ir::X86_16_INTERRUPT))
+        {
+            parts.push(super::x86_16_params::INTERRUPT_ASSUMPTION.to_owned());
         }
         if !parts.is_empty() {
             let mut line = self.line(0);
