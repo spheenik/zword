@@ -4020,10 +4020,12 @@ mod tests {
                 _: u64,
             ) -> Option<Arc<crate::decompile::return_uses::UnreadResult>> {
                 Some(Arc::new(crate::decompile::return_uses::UnreadResult {
+                    kept: None,
                     calls: vec![0x1000],
                     jumps: Vec::new(),
                     float_handed_on: false,
                     reached_calls: Default::default(),
+                    image_code_only: false,
                     vector: None,
                     handed_on: Vec::new(),
                 }))

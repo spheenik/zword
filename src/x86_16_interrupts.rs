@@ -6,10 +6,13 @@
 
 use std::collections::BTreeMap;
 
+use iced_x86::{Instruction, Mnemonic, OpKind, Register};
+
 use crate::ir::{
     BinaryOp, Effect, IrBlock, Location, RegisterSlice, Value, X86_16_ROOT_PREFIX,
     X86_16EffectKind, X86BitUpdate, X86Flag, X86StringOp,
 };
+use crate::x86_16_calls::register_bits;
 use crate::x86_16_flow::{Block, Flow, fixpoint};
 
 /// The registers that can be shown, two bits each in a mask of set bytes.
@@ -51,6 +54,56 @@ const DOS_SERVICES: [(u8, &str, &[&str]); 27] = [
     (0x4e, "find the first matching file", &["cx", "ds", "dx"]),
     (0x4f, "find the next matching file", &[]),
 ];
+
+/// The documented input registers of service `ah` of INT 21h, when it is
+/// listed. AH itself, the number, is read by every service.
+pub(crate) fn dos_service_inputs(ah: u8) -> Option<&'static [&'static str]> {
+    DOS_SERVICES
+        .iter()
+        .find(|&&(service, ..)| service == ah)
+        .map(|&(_, _, inputs)| inputs)
+}
+
+/// The register a DOS service takes by `name`.
+pub(crate) fn input_register(name: &str) -> Register {
+    match name {
+        "al" => Register::AL,
+        "ax" => Register::AX,
+        "bx" => Register::BX,
+        "cx" => Register::CX,
+        "dl" => Register::DL,
+        "dh" => Register::DH,
+        "dx" => Register::DX,
+        "si" => Register::SI,
+        "ds" => Register::DS,
+        "es" => Register::ES,
+        _ => Register::None,
+    }
+}
+
+/// The inputs of DOS service `ah` as bits of
+/// [`crate::x86_16_calls::register_bits`], when `ah` is known and listed.
+pub(crate) fn dos_input_bits(ah: Option<u8>) -> Option<u16> {
+    let inputs = dos_service_inputs(ah?)?;
+    Some(
+        inputs
+            .iter()
+            .fold(0, |bits, &name| bits | register_bits(input_register(name))),
+    )
+}
+
+/// The constant AH holds behind `instruction`, which writes it.
+pub(crate) fn ah_after(instruction: &Instruction) -> Option<u8> {
+    match (instruction.mnemonic(), instruction.op0_register()) {
+        (Mnemonic::Mov, Register::AH) if instruction.op1_kind() == OpKind::Immediate8 => {
+            Some(instruction.immediate8())
+        }
+        (Mnemonic::Mov, Register::AX) if instruction.op1_kind() == OpKind::Immediate16 => {
+            Some((instruction.immediate16() >> 8) as u8)
+        }
+        _ => None,
+    }
+}
 
 /// What is known where the walk is.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -116,13 +169,13 @@ pub(super) fn mark_inputs(
                 } = effect
                     && let X86_16EffectKind::Interrupt { number } = x86_16.kind
                 {
-                    let service = state
+                    let inputs = state
                         .ah
                         .filter(|_| number == 0x21)
-                        .and_then(|ah| DOS_SERVICES.iter().find(|&&(service, ..)| service == ah));
-                    x86_16.documented = service.is_some();
-                    x86_16.reads = match service {
-                        Some((_, _, inputs)) => std::iter::once("ah")
+                        .and_then(dos_service_inputs);
+                    x86_16.documented = inputs.is_some();
+                    x86_16.reads = match inputs {
+                        Some(inputs) => std::iter::once("ah")
                             .chain(inputs.iter().copied())
                             .map(named)
                             .collect(),

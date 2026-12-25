@@ -276,10 +276,12 @@ impl CalleeSource for Answers {
     fn unread_result(&self, address: u64) -> Option<std::sync::Arc<UnreadResult>> {
         (address == 0 && self.unread).then(|| {
             std::sync::Arc::new(UnreadResult {
+                kept: None,
                 calls: vec![0x4000],
                 jumps: Vec::new(),
                 float_handed_on: false,
                 reached_calls: Default::default(),
+                image_code_only: false,
                 vector: None,
                 handed_on: Vec::new(),
             })

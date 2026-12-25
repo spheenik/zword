@@ -715,4 +715,4 @@ fn read_slice(file: &[u8], at: usize, len: usize) -> Option<&[u8]> {
 
 #[cfg(test)]
 #[path = "ne_tests.rs"]
-mod tests;
+pub(crate) mod tests;

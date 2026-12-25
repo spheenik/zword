@@ -17001,6 +17001,167 @@ user-definitions
         Ok(())
     }
 
+    /// A DOS program whose entry, at offset 0, calls three functions: one at
+    /// 0x40 whose result it reads and which leaves AX as entered on one path,
+    /// one at 0x60 that returns what its callee at 0xa0 left in AX and whose
+    /// address the instruction at 0x100 takes, and one at 0x80 whose result it
+    /// overwrites. The data segment at image offset 0x200 makes it a program
+    /// with a relocation.
+    fn dos_results() -> Vec<u8> {
+        let mut image = vec![0xc3; 0x200];
+        image.resize(0x300, 0);
+        for (at, code) in [
+            // call 0x40; mov bx, ax; call 0x60; call 0x80; xor ax, ax; ret
+            (
+                0usize,
+                &[
+                    0xe8, 0x3d, 0, 0x89, 0xc3, 0xe8, 0x58, 0, 0xe8, 0x75, 0, 0x33, 0xc0, 0xc3,
+                ][..],
+            ),
+            // jcxz out; mov ax, [0x10]; out: ret
+            (0x40, &[0xe3, 3, 0xa1, 0x10, 0, 0xc3]),
+            // call 0xa0; ret
+            (0x60, &[0xe8, 0x3d, 0, 0xc3]),
+            // mov ax, 1; ret
+            (0x80, &[0xb8, 1, 0, 0xc3]),
+            // mov ax, [0x12]; ret
+            (0xa0, &[0xa1, 0x12, 0, 0xc3]),
+            // mov ax, 0x60
+            (0x100, &[0xb8, 0x60, 0]),
+            // mov ax, 0x20: the number of the data segment.
+            (0x1f0, &[0xb8, 0x20, 0]),
+        ] {
+            image[at..at + code.len()].copy_from_slice(code);
+        }
+        crate::mz::tests::program(&image, &[(0, 0x1f1)], (0, 0))
+    }
+
+    /// A value a 16-bit x86 function computes itself stays its value where it
+    /// is not known whether a caller reads it, though it also stores it.
+    #[test]
+    fn a_computed_sixteen_bit_result_is_kept_where_its_callers_are_unknown() -> Result<()> {
+        let mut image = vec![0xc3; 0x200];
+        image.resize(0x300, 0);
+        for (at, code) in [
+            // call 0x40; ret
+            (0usize, &[0xe8, 0x3d, 0, 0xc3][..]),
+            // mov ax, [0x10]; inc ax; mov [0x10], ax; ret
+            (0x40, &[0xa1, 0x10, 0, 0x40, 0xa3, 0x10, 0, 0xc3]),
+            // mov ax, 0x40: its address may be taken.
+            (0x100, &[0xb8, 0x40, 0]),
+            // mov ax, 0x20: the number of the data segment.
+            (0x1f0, &[0xb8, 0x20, 0]),
+        ] {
+            image[at..at + code.len()].copy_from_slice(code);
+        }
+        let program = crate::mz::tests::program(&image, &[(0, 0x1f1)], (0, 0));
+        let fixture = Fixture::build_with_bytes(&program);
+        let (root, binary) = (&fixture.root, &fixture.binary_id);
+        let crate::lookup::QuickOutcome::Decompiled(one) =
+            crate::lookup::decompile_at(root, binary, 0x1000_0040, 128, || {
+                crate::lookup::open_image_in_store(root, binary)
+            })?
+        else {
+            panic!("an MZ program should be supported");
+        };
+        let text: String = one
+            .decompilation
+            .lines
+            .iter()
+            .map(|line| format!("{}\n", line.text))
+            .collect();
+        assert!(text.contains("uint16_t sub_10000040("), "{text}");
+        assert!(!text.contains("return value unknown"), "{text}");
+        assert!(
+            text.contains(
+                "// note: the callers are not known to use the value returned here, \
+                 which may be a leftover: its address is taken"
+            ),
+            "{text}"
+        );
+        assert_eq!(
+            one.decompilation.artifact.status,
+            crate::decompile::DecompilationStatus::Complete,
+            "{text}"
+        );
+        Ok(())
+    }
+
+    /// What a 16-bit x86 function's callers do with its result prints the
+    /// same from a sweep as from the one-function command; without bit 89
+    /// no text says it is unknown.
+    #[test]
+    fn a_sweep_prints_sixteen_bit_results_as_the_one_function_command_does() -> Result<()> {
+        const BASE: u64 = 0x1000_0000;
+        let program = dos_results();
+        let direct = Fixture::build_with_bytes(&program);
+        let swept = Fixture::build_with_bytes(&program);
+        let (root, binary) = (&swept.root, &swept.binary_id);
+        let finished = |sweep: SweepProgress| -> Result<SweepPage> {
+            while run_sweep_slice(root, binary, &sweep.sweep_id, 8)?.pending > 0 {}
+            read_sweep_page(root, binary, &sweep.sweep_id, 0, 64)
+        };
+        let swept_text = |page: &SweepPage, address: u64| -> Result<String> {
+            let row = page
+                .entries
+                .iter()
+                .find(|entry| entry.candidate.address == address)
+                .and_then(|entry| entry.result.as_ref())
+                .context("missing entry")?;
+            let artifact = row
+                .decompilation_artifact_id
+                .as_deref()
+                .context("no text")?;
+            let text = crate::decomp_store::read_decompilation_page(
+                root, binary, address, artifact, 0, 128,
+            )?;
+            Ok(text.lines.iter().map(|l| format!("{}\n", l.text)).collect())
+        };
+
+        let page = finished(swept.prepare())?;
+        let mut texts = Vec::new();
+        for offset in [0x40, 0x60, 0x80] {
+            let address = BASE + offset;
+            let text = swept_text(&page, address)?;
+            let crate::lookup::QuickOutcome::Decompiled(one) =
+                crate::lookup::decompile_at(&direct.root, &direct.binary_id, address, 128, || {
+                    crate::lookup::open_image_in_store(&direct.root, &direct.binary_id)
+                })?
+            else {
+                panic!("an MZ program should be supported");
+            };
+            let one: String = one
+                .decompilation
+                .lines
+                .iter()
+                .map(|l| format!("{}\n", l.text))
+                .collect();
+            assert_eq!(text, one);
+            texts.push(text);
+        }
+        let [read, marked, unread] = &texts[..] else {
+            panic!("{texts:?}");
+        };
+        assert!(read.contains("uint16_t sub_10000040("), "{read}");
+        assert!(read.contains("return ax"), "{read}");
+        assert!(
+            marked.contains("void /* return value unknown */ sub_10000060("),
+            "{marked}"
+        );
+        assert!(
+            marked.contains("// note: the return value is unknown: its address is taken"),
+            "{marked}"
+        );
+        assert!(!marked.contains("return sub_"), "{marked}");
+        assert!(unread.contains("void sub_10000080("), "{unread}");
+        assert!(!unread.contains("unknown"), "{unread}");
+
+        let without = finished(swept.prepare_profile(SWEEP_PROFILE))?;
+        let text = swept_text(&without, BASE + 0x60)?;
+        assert!(!text.contains("return value"), "{text}");
+        Ok(())
+    }
+
     #[test]
     fn elf_i386_stack_words_preserve_v70_plans_and_detached_lookup_order() -> Result<()> {
         let fixture = Fixture::build_with_bytes(&crate::strings::fixtures::elf32());

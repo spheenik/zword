@@ -1870,10 +1870,12 @@ fn a_frame_buffer_given_to_stat_reads_no_field_through_its_address() {
 fn the_unread_return_evidence_matches_the_emitted_form() {
     let mut typing = Typing::default();
     typing.unread_by_callers(Some(crate::decompile::return_uses::UnreadResult {
+        kept: None,
         calls: vec![0x1000, 0x1010],
         jumps: vec![0x1004],
         float_handed_on: false,
         reached_calls: Default::default(),
+        image_code_only: false,
         vector: None,
         handed_on: Vec::new(),
     }));

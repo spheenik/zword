@@ -8075,10 +8075,12 @@ mod callee_log_tests {
             fn unread_result_handed_on(&self, address: u64) -> Option<Arc<UnreadResult>> {
                 (address == 0x7000).then(|| {
                     Arc::new(UnreadResult {
+                        kept: None,
                         calls: vec![0x7100],
                         jumps: Vec::new(),
                         float_handed_on: false,
                         reached_calls: Default::default(),
+                        image_code_only: false,
                         vector: None,
                         handed_on: vec![0x7200],
                     })
@@ -8215,6 +8217,7 @@ mod callee_log_tests {
             fn answer(address: u64) -> Option<Arc<UnreadResult>> {
                 (address == 0x7000).then(|| {
                     Arc::new(UnreadResult {
+                        kept: None,
                         calls: vec![0x7100],
                         jumps: Vec::new(),
                         float_handed_on: false,
@@ -8224,6 +8227,7 @@ mod callee_log_tests {
                             float_callees: Vec::new(),
                             second: true,
                         },
+                        image_code_only: false,
                         vector: None,
                         handed_on: Vec::new(),
                     })
@@ -8314,6 +8318,7 @@ mod callee_log_tests {
             fn answer(address: u64) -> Option<Arc<UnreadResult>> {
                 (address == 0x7000).then(|| {
                     Arc::new(UnreadResult {
+                        kept: None,
                         calls: vec![0x7100],
                         jumps: Vec::new(),
                         float_handed_on: false,
@@ -8323,6 +8328,7 @@ mod callee_log_tests {
                             float_callees: Vec::new(),
                             second: true,
                         },
+                        image_code_only: false,
                         vector: None,
                         handed_on: Vec::new(),
                     })

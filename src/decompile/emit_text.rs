@@ -8830,6 +8830,24 @@ impl Printer<'_> {
         // What the signature below does not say.
         let not_shown = [
             self.summary
+                .unknown_return
+                .as_ref()
+                .map(|why| format!("// note: the return value is unknown: {why}")),
+            self.summary
+                .leftover_return
+                .as_ref()
+                // Only of a signature that shows a value.
+                .filter(|_| {
+                    !self.void_return
+                        && matches!(self.summary.returns, Returns::Value | Returns::Sometimes)
+                })
+                .map(|why| {
+                    format!(
+                        "// note: the callers are not known to use the value returned here, \
+                         which may be a leftover: {why}"
+                    )
+                }),
+            self.summary
                 .unknown_params
                 .as_ref()
                 .map(|why| format!("// note: stack parameters are unknown: {why}")),
@@ -8925,6 +8943,7 @@ impl Printer<'_> {
             Returns::Value | Returns::Sometimes if emit::returns_pair(function) => "uint128_t",
             // The readable-declarations layer: every exit leaves no value
             // or what a `void` callee left.
+            _ if self.summary.unknown_return.is_some() => "void /* return value unknown */",
             _ if self.void_return => "void",
             Returns::Value | Returns::Sometimes => typed_return
                 .as_deref()

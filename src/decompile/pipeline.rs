@@ -2652,19 +2652,35 @@ fn typed_text(
     };
     // The return-types layer: a result every caller in the
     // image ignores is no result.
-    let unread = (profile.has_return_types() && profile.has_library_types())
-        .then(|| {
-            super::return_uses::forget_unread_result(
-                ir,
-                function,
-                callees,
-                profile.has_source_structure(),
-                profile.has_call_boundaries(),
-                profile.unread_view(),
-                float_kept,
-            )
-        })
-        .flatten();
+    // A 16-bit x86 function is asked about from semantic profile bit 89.
+    let unread = (profile.has_return_types()
+        && profile.has_library_types()
+        && (profile.has_x86_16_frames()
+            || side.is_none_or(|side| side.architecture != crate::ne::ARCHITECTURE)))
+    .then(|| {
+        super::return_uses::forget_unread_result(
+            ir,
+            function,
+            callees,
+            profile.has_source_structure(),
+            profile.has_call_boundaries(),
+            profile.unread_view(),
+            float_kept,
+        )
+    })
+    .flatten();
+    // What a 16-bit x86 function's callers do with a result that is not
+    // unread.
+    let doubt = (profile.has_x86_16_frames()
+        && unread.is_none()
+        && side.is_some_and(|side| side.architecture == crate::ne::ARCHITECTURE))
+    .then(|| super::return_uses::judge_x86_16_result(function, callees, profile.unread_view()))
+    .flatten();
+    let (unknown_return, leftover_return) = match doubt {
+        Some(super::return_uses::ResultDoubt::Unknown(why)) => (Some(why), None),
+        Some(super::return_uses::ResultDoubt::Leftover(why)) => (None, Some(why)),
+        None => (None, None),
+    };
     // A return those layers left no value names no second
     // register either.
     if let Some(plan) = pair_plan {
@@ -2706,7 +2722,7 @@ fn typed_text(
             }),
         callees,
     );
-    if unread.is_some() {
+    if unread.is_some() || unknown_return.is_some() {
         // Its tail calls hand on no result either.
         summary.returns = summary::Returns::Nothing;
     }
@@ -2725,6 +2741,15 @@ fn typed_text(
     {
         let graph_partial = side.is_some_and(|side| side.graph_partial);
         super::x86_16_params::infer(ir, graph_partial, &mut summary);
+        summary.leftover_return = leftover_return;
+        if unknown_return.is_some() {
+            summary.unknown_return = unknown_return;
+            function.issues.push(hir::Issue {
+                kind: IssueKind::UnknownReturn,
+                address: None,
+            });
+            function.status = Status::Partial;
+        }
         let gaps = [
             (IssueKind::SecondResultInDx, summary.unshown_dx),
             (IssueKind::UnprovenReturn, summary.unproven_return),

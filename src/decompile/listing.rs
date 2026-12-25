@@ -542,6 +542,7 @@ pub(crate) fn issue_reason(kind: IssueKind) -> &'static str {
         IssueKind::SecondResultInDx => {
             "a value is left in dx at the return and is not shown; it may be the high half of the result"
         }
+        IssueKind::UnknownReturn => "whether a value is returned, or which, is unknown",
         IssueKind::UnprovenReturn => {
             "a return is not proven to be one: sp is past a call or an instruction that is not lifted, or the return address may be written"
         }

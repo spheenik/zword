@@ -84,6 +84,7 @@ use super::pair_results::{SecondResult, SecondResultView};
 use crate::ir::FunctionIr;
 
 pub(super) mod call_pointers;
+pub(crate) mod x86_16;
 
 /// Executable bytes one index reads.
 const MAX_CODE_BYTES: u64 = 256 << 20;
@@ -107,8 +108,12 @@ pub const MAX_HANDED_ON_DEPTH: usize = 4;
 /// Why a function's result is unread: the call sites the image holds, every
 /// one of which overwrites the result registers before reading them, and the
 /// jumps to its entry, which must be the function's own.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UnreadResult {
+    /// Set where the answer is that the result is not unread (16-bit x86,
+    /// semantic profile bit 89): the other parts then say nothing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kept: Option<Kept>,
     /// The addresses of the `call` instructions, ascending.
     pub calls: Vec<u64>,
     /// The addresses of the jumps to the entry, ascending.
@@ -137,6 +142,10 @@ pub struct UnreadResult {
     /// earlier profile the answer without it.
     #[serde(default, skip_serializing_if = "ReachedCalls::is_empty")]
     pub reached_calls: ReachedCalls,
+    /// The answer rests on the call sites of the image's own bytes, and code
+    /// the program loads at run time would not be among them (16-bit x86).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub image_code_only: bool,
 }
 
 /// The result registers of a function that, after some call of it, reach a
@@ -357,6 +366,84 @@ pub(crate) fn visible_unread_result(
     }))
 }
 
+/// What a 16-bit x86 function's callers do with a result that is not
+/// unread.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Kept {
+    /// One reads AX.
+    Read,
+    /// Whether one reads AX is not known, and why.
+    Unknown(String),
+    /// None reads AX, but one reads DX, where the result may then be.
+    Upper,
+}
+
+/// Why the text doubts the result of a 16-bit x86 function.
+pub(crate) enum ResultDoubt {
+    /// The returns show no value: it is not known whether there is one.
+    Unknown(String),
+    /// A value the function computed is shown, which no caller is known to
+    /// use.
+    Leftover(String),
+}
+
+/// Judges the result of a 16-bit x86 function whose callers do not show it
+/// unread. One a caller reads is what AX holds at each return, whatever
+/// left it there (`Function::result_read`). Where that is not known and AX
+/// holds at no return a value the function made for it, neither `void` nor a
+/// value is claimed: the returns show none. So it is for a result a caller
+/// takes from DX, which the text does not show.
+pub(crate) fn judge_x86_16_result(
+    function: &mut Function,
+    callees: &dyn CalleeSource,
+    view: UnreadView,
+) -> Option<ResultDoubt> {
+    if callees
+        .prototype(&Callee::Address(function.entry))
+        .is_some()
+    {
+        return None;
+    }
+    let (why, upper) = match kept_result_for(callees, function.entry, view.without_float_calls())? {
+        Kept::Read => {
+            function.result_read = true;
+            return None;
+        }
+        Kept::Unknown(why) => (why, false),
+        Kept::Upper => ("a caller reads dx".to_owned(), true),
+    };
+    // Some return holds a value made for it: it is shown as it is.
+    let mut made = false;
+    // Some exit leaves in AX other than what it was entered with.
+    let mut left = false;
+    for block in &function.blocks {
+        match &block.term {
+            Terminator::Return { values, .. } => {
+                for &(loc, value) in values {
+                    let RetLoc::Integer(var) = loc else {
+                        continue;
+                    };
+                    left |= !matches!(function.value(value).op, super::hir::Op::LiveIn(same) if same == var);
+                    made |= super::emit::returned(function, values).is_some()
+                        && !super::calls::leftover(function, value, true, false);
+                }
+            }
+            Terminator::TailCall { .. } | Terminator::Unrecovered { .. } => left = true,
+            Terminator::IndirectJump { targets, .. } => left |= targets.is_empty(),
+            _ => {}
+        }
+    }
+    if !upper && (made || !left) {
+        return made.then_some(ResultDoubt::Leftover(why));
+    }
+    for block in &mut function.blocks {
+        if let Terminator::Return { values, .. } = &mut block.term {
+            values.retain(|(loc, _)| !matches!(loc, RetLoc::Integer(_)));
+        }
+    }
+    Some(ResultDoubt::Unknown(why))
+}
+
 /// `CalleeSource::unread_result` as a profile with `view` reads it. A
 /// profile that reads no more than the answer always held asks the
 /// question it always asked.
@@ -372,7 +459,18 @@ pub(crate) fn unread_result_for(
     } else {
         callees.unread_result_viewed(entry, view)
     };
-    visible_unread_result(answer, view)
+    visible_unread_result(answer, view).filter(|answer| answer.kept.is_none())
+}
+
+/// What `CalleeSource::unread_result` answers where the result is not
+/// unread.
+fn kept_result_for(callees: &dyn CalleeSource, entry: u64, view: UnreadView) -> Option<Kept> {
+    let answer = if view == UnreadView::default() {
+        callees.unread_result(entry)
+    } else {
+        callees.unread_result_viewed(entry, view)
+    };
+    answer?.kept.clone()
 }
 
 /// `CalleeSource::unread_result_handed_on` as a profile with `view` reads
@@ -387,7 +485,7 @@ pub(crate) fn unread_result_handed_on_for(
     } else {
         callees.unread_result_handed_on_viewed(entry, view)
     };
-    visible_unread_result(answer, view)
+    visible_unread_result(answer, view).filter(|answer| answer.kept.is_none())
 }
 
 impl UnreadResult {
@@ -396,7 +494,7 @@ impl UnreadResult {
     /// its text is unchanged.
     pub fn handed_on_clause(&self) -> String {
         if self.handed_on.is_empty() {
-            return String::new();
+            return self.image_code_clause().to_owned();
         }
         let callers: Vec<String> = self
             .handed_on
@@ -404,9 +502,18 @@ impl UnreadResult {
             .map(|entry| format!("0x{entry:x}"))
             .collect();
         format!(
-            ", or returns them from a function whose callers do ({})",
-            callers.join(", ")
+            ", or returns them from a function whose callers do ({}){}",
+            callers.join(", "),
+            self.image_code_clause()
         )
+    }
+
+    fn image_code_clause(&self) -> &'static str {
+        if self.image_code_only {
+            " (code loaded at run time from outside the image is not seen)"
+        } else {
+            ""
+        }
     }
 }
 
@@ -1702,12 +1809,14 @@ impl CallerIndex {
                 .binary_search_by_key(&entry, |&(handler, _)| handler)
                 .ok()?;
             return Some(UnreadResult {
+                kept: None,
                 calls: Vec::new(),
                 jumps: Vec::new(),
                 float_handed_on: false,
                 vector: Some(arm32.handlers[at].1),
                 handed_on: Vec::new(),
                 reached_calls: ReachedCalls::default(),
+                image_code_only: false,
             });
         }
         if self.taken.binary_search(&entry).is_ok() {
@@ -1736,12 +1845,14 @@ impl CallerIndex {
         jumps.sort_unstable();
         jumps.dedup();
         Some(UnreadResult {
+            kept: None,
             calls,
             jumps,
             float_handed_on,
             vector: None,
             handed_on: Vec::new(),
             reached_calls: reached_calls.finish(),
+            image_code_only: false,
         })
     }
 
@@ -1826,12 +1937,14 @@ impl CallerIndex {
         jumps.sort_unstable();
         jumps.dedup();
         Some(UnreadResult {
+            kept: None,
             calls,
             jumps,
             float_handed_on,
             handed_on,
             vector: None,
             reached_calls: reached_calls.finish(),
+            image_code_only: false,
         })
     }
 

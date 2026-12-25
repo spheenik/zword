@@ -63,6 +63,9 @@ const NEW_HEADER_LIMIT: u32 = 0x1000_0000;
 /// Instructions read from the entry point for the first load of `ds` and `ss`.
 const STARTUP_INSTRUCTIONS: usize = 64;
 
+/// The bytes of a far call or jump.
+const TRANSFER_BYTES: u32 = 5;
+
 /// The most bytes of one x86 instruction.
 const MAX_INSTRUCTION_BYTES: usize = 15;
 
@@ -137,6 +140,9 @@ pub struct Program {
     /// The targets of the relocated far calls and jumps in code segments, by
     /// the address of the inline far pointer.
     pub far_transfers: BTreeMap<u64, NeRelocation>,
+    /// What each word the loader adjusts is, as the bytes around it say,
+    /// once for each segment that holds it.
+    pub relocations: Vec<Relocation>,
     /// Entries in the relocation table.
     pub relocation_count: u16,
     /// File offset of the program image, in bytes.
@@ -146,6 +152,40 @@ pub struct Program {
     pub unmapped_bytes: u32,
     /// Bytes of the file after the program image (overlays or appended data).
     pub trailing_bytes: u64,
+}
+
+/// What one word the loader adjusts is part of. The bytes may only look like
+/// an instruction.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Relocation {
+    /// The segment word of the `call far` at `at` to `paragraph:offset`.
+    /// `code` says whether the bytes belong to a code segment.
+    Call {
+        at: u64,
+        paragraph: u16,
+        offset: u16,
+        code: bool,
+    },
+    /// The same of a `jmp far` in a code segment.
+    Jump {
+        at: u64,
+        paragraph: u16,
+        offset: u16,
+    },
+    /// The same of a `jmp far` in a segment that is no code, where a program
+    /// keeps the slots it calls through.
+    Slot {
+        at: u64,
+        paragraph: u16,
+        offset: u16,
+    },
+    /// Any other word, at `at`, that names `paragraph`: it may be half of a
+    /// far pointer. `before` is the word the image has right before it.
+    Pointer {
+        at: u64,
+        paragraph: u16,
+        before: Option<u16>,
+    },
 }
 
 impl Program {
@@ -159,6 +199,12 @@ impl Program {
 /// The address of `segment:offset`.
 fn linear(segment: u16, offset: u16) -> u64 {
     (u64::from(segment) << 16) | u64::from(offset)
+}
+
+/// The address in memory of `address`, a `segment:offset` as [`linear`]
+/// puts it: two segments may hold one byte.
+pub(crate) fn linear_address(address: u64) -> u64 {
+    (address >> 16) * 16 + (address & 0xffff)
 }
 
 /// The little-endian word at `at`, when `bytes` holds it.
@@ -308,6 +354,7 @@ pub fn parse(source: &mut (impl Read + Seek)) -> Result<Program> {
 
     let mut segments = lay_out_segments(&header, &image, &places);
     let far_transfers = classify_code(&mut segments, &header, &image, &places);
+    let relocations = relocations(&segments, &image, &places);
     let unmapped_bytes = unmapped_bytes(&segments, header.image_size);
 
     Ok(Program {
@@ -317,10 +364,114 @@ pub fn parse(source: &mut (impl Read + Seek)) -> Result<Program> {
             header.entry_offset,
         ),
         far_transfers,
+        relocations,
         relocation_count: header.relocation_count,
         image_start: header.image_start,
         unmapped_bytes,
         trailing_bytes: length - header.image_start - u64::from(header.image_size),
+    })
+}
+
+/// [`Program::relocations`].
+fn relocations(segments: &[Segment], image: &[u8], places: &[usize]) -> Vec<Relocation> {
+    let mut relocations = Vec::new();
+    for &place in places {
+        let Some(value) = word(image, place) else {
+            continue;
+        };
+        let paragraph = LOAD_PARAGRAPH.wrapping_add(value);
+        let mut transfer = false;
+        if let Some((start, opcode, offset)) = far_opcode(image, place) {
+            // What the last segment that starts before it is decides whether
+            // the bytes are code (see [`FarTransfer::owner`]).
+            let code = segments
+                [..segments.partition_point(|segment| segment.image_offset <= start)]
+                .last()
+                .is_some_and(|owner| owner.is_code);
+            for (_, at) in holding(segments, start, TRANSFER_BYTES) {
+                transfer = true;
+                relocations.push(match (opcode, code) {
+                    (FAR_CALL, _) => Relocation::Call {
+                        at,
+                        paragraph,
+                        offset,
+                        code,
+                    },
+                    (_, true) => Relocation::Jump {
+                        at,
+                        paragraph,
+                        offset,
+                    },
+                    (_, false) => Relocation::Slot {
+                        at,
+                        paragraph,
+                        offset,
+                    },
+                });
+            }
+        }
+        // A word that an instruction loads may be a pointer's segment and
+        // the bytes before it only look like a transfer: it is both then.
+        if transfer && !is_loaded(image, place) {
+            continue;
+        }
+        let Ok(start) = u32::try_from(place) else {
+            continue;
+        };
+        let before = place.checked_sub(2).and_then(|at| word(image, at));
+        relocations.extend(
+            holding(segments, start, 2).map(|(_, at)| Relocation::Pointer {
+                at,
+                paragraph,
+                before,
+            }),
+        );
+    }
+
+    relocations
+}
+
+/// The word that the instruction starting at `at` of `bytes` loads as an
+/// address or a constant, and where it is: `mov r16, imm16`, `push imm16`,
+/// `mov r/m16, imm16` and `lea r16, [disp16]`.
+pub(crate) fn loaded_word(bytes: &[u8], at: usize) -> Option<(usize, u16)> {
+    let operand = match *bytes.get(at)? {
+        0xb8..=0xbf | 0x68 => 1,
+        0x8d if bytes.get(at + 1)? & 0xc7 == 0x06 => 2,
+        0xc7 if bytes.get(at + 1)? & 0x38 == 0 => {
+            let modrm = bytes[at + 1];
+            match (modrm >> 6, modrm & 7) {
+                (0, 6) | (2, _) => 4,
+                (1, _) => 3,
+                _ => 2,
+            }
+        }
+        _ => return None,
+    };
+    Some((at + operand, word(bytes, at + operand)?))
+}
+
+/// Whether the bytes allow an instruction that loads the word at `place`.
+fn is_loaded(image: &[u8], place: usize) -> bool {
+    // At most an opcode, a ModRM byte and a displacement come before it.
+    (place.saturating_sub(4)..place)
+        .any(|at| loaded_word(image, at).is_some_and(|(operand, _)| operand == place))
+}
+
+/// The segments that hold the `length` bytes at image offset `start` whole,
+/// by index, and the address each has them at: two do where neighbours share
+/// a paragraph.
+fn holding(
+    segments: &[Segment],
+    start: u32,
+    length: u32,
+) -> impl Iterator<Item = (usize, u64)> + '_ {
+    let next = segments.partition_point(|segment| segment.image_offset <= start);
+    (next.saturating_sub(2)..next).filter_map(move |index| {
+        let holder = &segments[index];
+        let distance = start - holder.image_offset;
+        (distance + length <= holder.file_size)
+            .then(|| (index, holder.address() + u64::from(distance)))
     })
 }
 
@@ -576,27 +727,34 @@ fn startup_segment(
 }
 
 /// The far call or jump whose segment word is at `place`, once for each
-/// segment that holds the whole instruction: two do where neighbours share a
-/// paragraph. Its target must be a stored byte of a segment.
+/// segment that holds the whole instruction. Its target must be a stored byte
+/// of a segment.
 fn far_transfers(segments: &[Segment], image: &[u8], place: usize) -> Vec<FarTransfer> {
     let Some((start, target, address)) = decode_far_transfer(segments, image, place) else {
         return Vec::new();
     };
 
     let next = segments.partition_point(|segment| segment.image_offset <= start);
-    (next.saturating_sub(2)..next)
-        .filter_map(|source| {
-            let holder = &segments[source];
-            let distance = start - holder.image_offset;
-            (distance + 5 <= holder.file_size).then(|| FarTransfer {
-                owner: next - 1,
-                source,
-                pointer: holder.address() + u64::from(distance) + 1,
-                target,
-                address,
-            })
+    holding(segments, start, TRANSFER_BYTES)
+        .map(|(source, at)| FarTransfer {
+            owner: next - 1,
+            source,
+            pointer: at + 1,
+            target,
+            address,
         })
         .collect()
+}
+
+/// The far call or jump the bytes before `place` of the image begin, if they
+/// do: its image offset, its opcode and the offset it names.
+fn far_opcode(image: &[u8], place: usize) -> Option<(u32, u8, u16)> {
+    let start = place.checked_sub(3)?;
+    let &opcode @ (FAR_CALL | FAR_JUMP) = image.get(start)? else {
+        return None;
+    };
+
+    Some((u32::try_from(start).ok()?, opcode, word(image, place - 2)?))
 }
 
 /// Read the far call or jump whose segment word is at `place`: its image
@@ -606,19 +764,10 @@ fn decode_far_transfer(
     image: &[u8],
     place: usize,
 ) -> Option<(u32, usize, u64)> {
-    let opcode = place.checked_sub(3)?;
-    if !matches!(image.get(opcode), Some(&(FAR_CALL | FAR_JUMP))) {
-        return None;
-    }
-
-    let offset = word(image, place - 2)?;
+    let (start, _, offset) = far_opcode(image, place)?;
     let paragraph = LOAD_PARAGRAPH.wrapping_add(word(image, place)?);
     let target = segment_index(segments, paragraph, offset)?;
-    Some((
-        u32::try_from(opcode).ok()?,
-        target,
-        linear(paragraph, offset),
-    ))
+    Some((start, target, linear(paragraph, offset)))
 }
 
 /// Whether `int vector` returns to the instruction after it. `before` holds

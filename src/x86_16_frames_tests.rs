@@ -866,6 +866,29 @@ fn a_register_popped_back_is_a_save_only_where_it_is_read() {
     refused(&lifted(&code, RET));
 }
 
+#[test]
+fn a_register_popped_back_for_an_interrupt_is_read() {
+    let listed = Some((1, X86_16WordsSource::CalleeList));
+    // push dx; push ax; call 0x100; mov si,ax; pop dx; pop dx; ...
+    let code = |tail: &[u8]| {
+        let mut code = vec![0x52, 0x50, 0xe8, 0xeb, 0, 0x8b, 0xf0, 0x5a, 0x5a];
+        code.extend(tail);
+        code
+    };
+    // mov ah,9; int 21h; ret: the string is at DX.
+    let shown = code(&[0xb4, 9, 0xcd, 0x21, 0xc3]);
+    assert_eq!(passed(&shown, READS_ONE), listed);
+    // A service not known, and another interrupt, may read it.
+    assert_eq!(passed(&code(&[0xcd, 0x21, 0xc3]), READS_ONE), listed);
+    assert_eq!(passed(&code(&[0xcd, 0x10, 0xc3]), READS_ONE), listed);
+    // mov ax,0x4c00; int 21h: it takes AL and does not return.
+    let ended = code(&[0xb8, 0, 0x4c, 0xcd, 0x21]);
+    assert_eq!(passed(&ended, READS_ONE), None);
+    // mov ah,0x19; int 21h; mov dx,0; ret: the service takes nothing.
+    let asked = code(&[0xb4, 0x19, 0xcd, 0x21, 0xba, 0, 0, 0xc3]);
+    assert_eq!(passed(&asked, READS_ONE), None);
+}
+
 /// `push bp; mov bp,sp`, `body`, `pop bp; ret`, with the near calls of
 /// `body` given as `call(offset)`.
 fn framed(body: &[&[u8]]) -> Vec<u8> {

@@ -584,10 +584,12 @@ fn the_plain_row_prints_no_thunk_note() {
 
 fn unread(float_handed_on: bool) -> super::return_uses::UnreadResult {
     super::return_uses::UnreadResult {
+        kept: None,
         calls: vec![ENTRY + 0x4000],
         jumps: Vec::new(),
         float_handed_on,
         reached_calls: Default::default(),
+        image_code_only: false,
         vector: None,
         handed_on: Vec::new(),
     }

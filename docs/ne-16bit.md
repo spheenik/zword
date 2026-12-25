@@ -228,7 +228,8 @@ join with such a path counts from the join. A return reached that way without
 address, prints as a return but is not proven to be one: the function is
 partial.
 
-Only `ax` is shown as a result. Where a value written to `dx` reaches a return
+Only `ax` is shown as a result (whether there is one is in [Whether a function
+returns a value](#whether-a-function-returns-a-value)). Where a value written to `dx` reaches a return
 and nothing reads it, the function says
 `// note: the value left in dx at return is not shown` and is partial: it may be
 the high half of the result. A `dx` that holds its entry value again at the
@@ -471,6 +472,108 @@ bounded depth.
   A jump in data still to be filled in is
   `unknown=runtime-slot`.
 - Anything else is `unknown=` with the reason.
+
+## Whether a function returns a value
+
+From semantic profile bit 89 the callers in a DOS program are asked what they
+do with a function's result (`src/decompile/return_uses/x86_16.rs`). The text
+then says one of three things:
+
+- **No caller reads it.** The function is `void`. This holds only where no
+  caller reads AX and none certainly reads DX, each only where the function
+  may change it: what a caller reads of a register the function leaves is not
+  its result.
+- **A caller reads AX.** What AX holds at each return is the result, also
+  where a call left it there (`return sub_x();`). A return that AX reaches
+  only as the function was entered stays `return;`; where that is one of
+  several values it may hold there, the value is shown.
+- **Not known.** A value the function itself made for a return is shown as
+  before, with a note that no caller is known to use it and it may be a
+  leftover; the note does not make the function partial. Where AX holds only a call's result or a leftover, the function is
+  declared `void /* return value unknown */`, a note gives the reason, and it
+  is partial. So is one of which a caller certainly reads DX and none reads AX:
+  DX is not shown. A function that leaves AX as entered at every exit is
+  `void`.
+
+An NE program's callers are not read (its exports and data relocations are
+not), so every NE function is in the third case.
+
+The image's bytes are all that is known, so the rules take more for a
+possibility than is one:
+
+- A call site is a near or a relocated far call anywhere in the image, also
+  one that no traversal reaches, and a call of a far jump slot that leads to
+  the function. More than 64 sites are not answered.
+- The function's address is taken, and it is not answered, when a relocated
+  segment word goes with its offset; when an instruction of its segment
+  loads its offset as a constant or an address; when its offset is in a table
+  of a `cs:` indirect call or jump; when, in a segment that can hold an
+  indirect near call or jump, its offset is a word, at any byte, among the 512
+  from four before the displacement of a `cs:` memory operand of that segment;
+  or, where the segment's bytes can hold an
+  indirect near call or jump (`push` with a `ret` right behind it is one),
+  when a data segment has its offset as a word.
+  The same holds, as far as the callers asked go, for an address inside a
+  function whose code runs on to the call site or return in question.
+- A jump to the function from outside it prevents an answer. So does a
+  function holding a call site that is not followed whole or does not reach a
+  return the walk found, and a return that the stack as analyzed may not take
+  back behind the call.
+- A function that cannot reach a return, as one that ends the program or
+  loops, is not answered: what follows a call of it does not run after it.
+- After each site the code is followed until AL and AH are both written,
+  through the callees and, at a return, at the callers of the function that
+  returns, at most four up. An indirect call or
+  jump, a slot the program may rewrite, a software interrupt other than a
+  listed DOS service and what follows one are not followed. A listed DOS
+  service is followed: its documented inputs are reads.
+- One question asks about at most 256 functions, looks at no call site that
+  more than 64 functions hold, and answers nothing about a segment whose
+  functions hold more than a megabyte between them. A callee that reaches
+  more than 4096 pairs of callee and live register, its own among them, is
+  unknown.
+- A read says the function returns a value only if it is certain: an
+  instruction reads AL, and no callee on the way may have written AX. A push
+  is such a read only where each function that holds it is shown to load the
+  pushed word; one that may only save the register or make room is not, nor
+  are `pusha` and an exchange of two registers. `and al, 0` and `or al, 0ffh`
+  write and do not read. After a read that is not certain, of AH alone or of
+  what a callee may have replaced, whether there is a result is not known.
+- A function that pushes AX or DX and pops it back on every path has not
+  written it.
+
+### Known limits
+
+The rules may call a result unread, though it is read, where the reader is
+reached only through:
+
+- an address whose segment and offset are loaded more than 16 bytes apart;
+- a table of offsets whose segment the code gives as a constant;
+- a table in the code segment that no `cs:` operand names, also where DS is
+  set from CS and the operand that reads it has no override, or where the
+  table's address is only in a register or a variable;
+- an entry more than 508 bytes past the displacement of a `cs:` operand that
+  is no call or jump;
+- a `call far [mem]` to an address nothing in the image spells out;
+- code the program loads at run time from outside the image, as an overlay
+  or a module (the text's note says so).
+
+The text may show a value that is none:
+
+- a value the function computed is shown where its callers are not known, as
+  the `n + 1` that `n++` leaves in AX (a note says so);
+- a register saved by other means than `push` and `pop`, stored and reloaded
+  from its slot or moved to another register or to memory and back, counts as
+  read;
+- a `push` that only makes room, which the caller's cleanup removes, may
+  count as an argument and so as a read.
+
+A result is taken to be in AX or DX:AX. A caller that uses only the DX half
+behind code that cannot be followed is not seen, and a result in DX:AX is
+still printed as AX alone.
+
+A table of offsets is not ended where a switch table of the function is, so
+words behind one can leave a function unanswered.
 
 ## References
 

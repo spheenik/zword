@@ -2,7 +2,7 @@
 //! stack frames and judged by the stack walk (`x86_16_stack`). The lift of a
 //! function and the summary of a callee are both this.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use iced_x86::{
     Code, FlowControl, Instruction, InstructionInfoFactory, Mnemonic, OpAccess, OpKind, Register,
@@ -15,11 +15,11 @@ use super::{
     BinaryOp, CallConvention, ControlTarget, Effect, I386Basis, InstructionIr, IrBlock, LiftStatus,
     Location, RegisterSlice, Value, X86_16_STACK_POINTER, X86_16Call, X86_16Callee,
     X86_16EffectKind, X86_16Opaque, X86_16Segment, X86_16Site, X86_16Words, X86_16WordsSource,
-    x86_16_arguments_at,
+    dos_input_bits, x86_16_ah_after, x86_16_arguments_at,
 };
 use crate::analysis::{Block, FunctionGraph, InstructionRecord};
 use crate::x86_16_calls::{
-    CalleeStack, CalleeSummary, clears, decode, next_address, register_bits,
+    CalleeStack, CalleeSummary, decode, next_address, register_bits, sets_unread,
 };
 
 /// Whether `graph` is 16-bit x86 code.
@@ -224,8 +224,48 @@ pub(super) fn judge(graph: &FunctionGraph, facts: &HashMap<u64, CalleeSummary>) 
     }
 }
 
+/// What the frame of a function says of the words it pushes and of its
+/// returns.
+#[derive(Debug, Default)]
+pub(crate) struct FrameUse {
+    /// The pushes whose word a `pop` puts back into the register it was read
+    /// from, each with those pops.
+    pub saves: BTreeMap<u64, Vec<u64>>,
+    /// The pushes whose word is shown to be read: those loaded into another
+    /// register ([`StackEvidence::moved_pushes`]), and those of
+    /// [`StackEvidence::read_pushes`] that are none of `saves` (after a call
+    /// of unknown stack effect, the `pop` that gives a register back counts
+    /// there as a load). Any other may only save the register or make room.
+    pub read_pushes: BTreeSet<u64>,
+    /// Some return of it is not proven to leave through its return address
+    /// with `sp` back where it was.
+    pub unbalanced: bool,
+}
+
+pub(crate) fn frame_use(graph: &FunctionGraph) -> FrameUse {
+    let evidence = judge(graph, &crate::x86_16_calls::callee_summaries(graph)).evidence;
+    let mut saves = BTreeMap::<u64, Vec<u64>>::new();
+    for (&pop, registers) in &evidence.restored {
+        for &(_, push) in registers {
+            saves.entry(push).or_default().push(pop);
+        }
+    }
+    FrameUse {
+        read_pushes: evidence
+            .read_pushes
+            .iter()
+            .filter(|push| !saves.contains_key(push))
+            .chain(&evidence.moved_pushes)
+            .copied()
+            .collect(),
+        saves,
+        unbalanced: evidence.contradicts_a_return() || !evidence.unproven.is_empty(),
+    }
+}
+
 /// Whether what the `pop` at `pop` wrote to its register is read before that
-/// is written again. A call reads nothing here but its operands.
+/// is written again. A call reads nothing here but its operands; a DOS service
+/// takes its documented inputs, and any other interrupt may take anything.
 fn popped_read(graph: &FunctionGraph, pop: u64) -> PoppedRead {
     let popped = graph.blocks.iter().enumerate().find_map(|(block, found)| {
         let mut records = found.instructions.iter();
@@ -237,30 +277,52 @@ fn popped_read(graph: &FunctionGraph, pop: u64) -> PoppedRead {
         return PoppedRead::Read;
     };
     let mut factory = InstructionInfoFactory::new();
-    // Each path on: the block, where in it to go on, and the bytes of the
-    // register that still hold what was popped.
-    let mut paths = vec![popped];
+    // Each path on: the block, where in it to go on, the bytes of the
+    // register that still hold what was popped, and the constant in AH.
+    let mut paths = vec![(popped.0, popped.1, popped.2, None)];
     let mut seen = HashSet::new();
     let mut read = PoppedRead::Never;
-    'path: while let Some((block, index, mut bytes)) = paths.pop() {
+    'path: while let Some((block, index, mut bytes, mut ah)) = paths.pop() {
         for record in &graph.blocks[block].instructions[index..] {
             let Some(instruction) = decode(record) else {
                 read = PoppedRead::Left;
                 continue 'path;
             };
             let mut written = 0;
-            let clears = clears(&instruction);
+            let mut ah_written = false;
+            let sets = sets_unread(&instruction);
             for used in factory.info(&instruction).used_registers() {
                 let used_bytes = register_bits(used.register()) & bytes;
+                ah_written |= register_bits(Register::AH) & register_bits(used.register()) != 0
+                    && !matches!(used.access(), OpAccess::Read | OpAccess::CondRead);
                 match used.access() {
                     OpAccess::Write => written |= used_bytes,
                     OpAccess::CondWrite => {}
-                    _ if clears => written |= used_bytes,
+                    _ if sets => written |= used_bytes,
                     _ if used_bytes != 0 => return PoppedRead::Read,
                     _ => {}
                 }
             }
             bytes &= !written;
+            if ah_written {
+                ah = x86_16_ah_after(&instruction);
+            }
+            if instruction.flow_control() == FlowControl::Interrupt {
+                let service = ah.filter(|_| {
+                    instruction.mnemonic() == Mnemonic::Int && instruction.immediate8() == 0x21
+                });
+                let taken = dos_input_bits(service);
+                // AH is the number of every service.
+                let number = register_bits(Register::AH);
+                if taken.is_none_or(|taken| (taken | number) & bytes != 0) {
+                    return PoppedRead::Read;
+                }
+                // The program ends, or AH is the service's from here.
+                if ah == Some(0x4c) {
+                    continue 'path;
+                }
+                ah = None;
+            }
             if bytes == 0
                 || matches!(
                     instruction.flow_control(),
@@ -276,7 +338,7 @@ fn popped_read(graph: &FunctionGraph, pop: u64) -> PoppedRead {
         }
         for next in successors {
             match graph.blocks.iter().position(|other| other.start == *next) {
-                Some(next) if seen.insert((next, bytes)) => paths.push((next, 0, bytes)),
+                Some(next) if seen.insert((next, bytes, ah)) => paths.push((next, 0, bytes, ah)),
                 Some(_) => {}
                 None => read = PoppedRead::Left,
             }

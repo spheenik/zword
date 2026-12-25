@@ -106,14 +106,14 @@ fn parsed(file: &[u8]) -> NeModule {
     parse_ne(&mut cursor, offset).unwrap()
 }
 
-fn open(file: &[u8]) -> Result<Image> {
+pub(crate) fn open(file: &[u8]) -> Result<Image> {
     Image::open_snapshot_bytes(Path::new("module.exe"), Arc::from(file.to_vec()))
 }
 
 /// Segment 1: `push bp; mov bp,sp; mov ax,[bp+6]; call far KERNEL.91;
 /// call far 2:0010; jmp short +0; inc ax; pop bp; retf 2` with the two far
 /// pointers patched by relocation records.
-fn entry_module() -> Vec<u8> {
+pub(crate) fn entry_module() -> Vec<u8> {
     let mut one = vec![
         0x55, 0x8b, 0xec, 0x8b, 0x46, 0x06, // push bp; mov bp,sp; mov ax,[bp+6]
         0x9a, 0xff, 0xff, 0x00, 0x00, // call far (KERNEL.91) at 0x06

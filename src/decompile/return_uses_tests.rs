@@ -392,10 +392,12 @@ fn leftover() -> FunctionIr {
 
 fn unread(calls: &[u64], jumps: &[u64]) -> Option<UnreadResult> {
     Some(UnreadResult {
+        kept: None,
         calls: calls.to_vec(),
         jumps: jumps.to_vec(),
         float_handed_on: false,
         reached_calls: Default::default(),
+        image_code_only: false,
         vector: None,
         handed_on: Vec::new(),
     })

@@ -4426,6 +4426,7 @@ impl<'a> Builder<'a> {
                 function_ends: Vec::new(),
                 explicit_returns: false,
                 explicit_entry_returns: false,
+                result_read: false,
                 void_leftovers: Vec::new(),
             },
             block_phis: vec![Vec::new(); blocks],

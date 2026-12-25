@@ -4322,6 +4322,19 @@ impl Image {
             .internal()
     }
 
+    /// The relocations of a DOS program
+    /// ([`crate::mz::Program::relocations`]), read from the file. `None`
+    /// for any other format, when the file does not parse, or when bytes of
+    /// the image lie in no segment, where a word could not be shown.
+    pub(crate) fn dos_relocations(&self) -> Option<Vec<crate::mz::Relocation>> {
+        if self.info.format != crate::mz::FORMAT {
+            return None;
+        }
+        let file = self.file.lock().ok()?;
+        let program = crate::mz::parse(&mut file.try_clone().ok()?).ok()?;
+        (program.unmapped_bytes == 0).then_some(program.relocations)
+    }
+
     /// Whether the instruction at `address` is a software interrupt of a DOS
     /// program that returns to the next instruction
     /// ([`crate::mz::interrupt_returns`]).

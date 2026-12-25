@@ -698,7 +698,7 @@ impl RegisterReads {
 }
 
 /// `xor ax, ax` and its kin write their register without reading it.
-pub(crate) fn clears(instruction: &Instruction) -> bool {
+fn clears(instruction: &Instruction) -> bool {
     instruction.op_count() == 2
         && instruction.op0_kind() == OpKind::Register
         && instruction.op1_kind() == OpKind::Register
@@ -707,6 +707,34 @@ pub(crate) fn clears(instruction: &Instruction) -> bool {
             instruction.mnemonic(),
             Mnemonic::Xor | Mnemonic::Sub | Mnemonic::Sbb
         )
+}
+
+/// Whether `instruction` writes its register operand without reading it:
+/// what [`clears`] knows, `and r, 0` and `or r, -1`.
+pub(crate) fn sets_unread(instruction: &Instruction) -> bool {
+    if clears(instruction) {
+        return true;
+    }
+    if instruction.op_count() != 2
+        || instruction.op0_kind() != OpKind::Register
+        || !matches!(
+            instruction.op1_kind(),
+            OpKind::Immediate8 | OpKind::Immediate16 | OpKind::Immediate8to16
+        )
+    {
+        return false;
+    }
+    let all = if instruction.op0_register().size() == 1 {
+        0xff
+    } else {
+        0xffff
+    };
+    let constant = instruction.immediate(1) as u16 & all;
+    match instruction.mnemonic() {
+        Mnemonic::And => constant == 0,
+        Mnemonic::Or => constant == all,
+        _ => false,
+    }
 }
 
 /// What some path from the entry of `graph` may read of

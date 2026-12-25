@@ -574,7 +574,7 @@ fn returned_under(
     });
     match (integer, float) {
         (Some((_, value)), Some(float)) => {
-            if super::calls::leftover(function, value, true) {
+            if super::calls::leftover(function, value, true, true) {
                 Some(float)
             } else {
                 integer
@@ -583,6 +583,10 @@ fn returned_under(
         // The explicit-returns layer: a return that would show nothing
         // states what the integer return register holds.
         (None, None) if explicit => left_integer(function, values, function.explicit_entry_returns),
+        // A result a caller is known to read (`Function::result_read`): all
+        // but the register as the function received it is shown.
+        (None, None) if function.result_read => left_integer(function, values, true)
+            .filter(|&(_, value)| !matches!(function.value(value).op, Op::LiveIn(_))),
         (None, float) => float,
         (integer, None) => integer,
     }

@@ -1905,7 +1905,7 @@ pub(super) fn ambiguous_floats(function: &Function, site: &CallSite, args: &[Rec
         let ambiguous = match listed(integer_root).map(|integer| (integer, held(function, integer)))
         {
             Some((_, Held::Entry)) => true,
-            Some((integer, Held::Set)) => leftover(function, integer.value, false),
+            Some((integer, Held::Set)) => leftover(function, integer.value, false, true),
             _ => false,
         };
         if ambiguous {
@@ -1946,7 +1946,16 @@ pub(super) fn read_by_an_instruction(function: &Function, value: ValueId) -> boo
 /// earlier call moved into the register were put there on purpose. At a
 /// return, what an earlier call left in the return register and the entry
 /// stack pointer (`mov rax, rsp` of a prologue) are leftovers.
-pub(super) fn leftover(function: &Function, value: ValueId, at_return: bool) -> bool {
+///
+/// Without `read_counts` a value the function computed stays one of its own
+/// though an instruction reads it, and any entry value and any unmodeled
+/// result is a leftover.
+pub(super) fn leftover(
+    function: &Function,
+    value: ValueId,
+    at_return: bool,
+    read_counts: bool,
+) -> bool {
     let mut seen: Vec<ValueId> = Vec::new();
     let mut work = vec![(value, 0u8)];
     while let Some((id, depth)) = work.pop() {
@@ -1963,10 +1972,10 @@ pub(super) fn leftover(function: &Function, value: ValueId, at_return: bool) -> 
             Op::LiveIn(var) if at_return && function.var_is(*var, "rsp") => {}
             // Below a join: a path on which the function did not set the
             // register.
-            Op::LiveIn(_) | Op::Unknown { .. } if depth > 0 => {}
+            Op::LiveIn(_) | Op::Unknown { .. } if depth > 0 || !read_counts => {}
             op if op.is_leaf() || matches!(op, Op::CallResult { .. }) => return false,
             _ => {
-                if !read_by_an_instruction(function, id) {
+                if !(read_counts && read_by_an_instruction(function, id)) {
                     return false;
                 }
             }
@@ -2024,7 +2033,7 @@ fn float_arguments<'a>(
             // the function's entry value (`this` handed on to a method).
             let contended = match state.get(index).copied().flatten() {
                 Some((integer, Held::Set)) => {
-                    arg.spare || !leftover(function, integer.value, false)
+                    arg.spare || !leftover(function, integer.value, false, true)
                 }
                 Some(_) => arg.spare,
                 None => false,

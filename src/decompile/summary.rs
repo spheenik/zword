@@ -100,6 +100,14 @@ pub struct FunctionSummary {
     /// does (16-bit x86).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub unshown_dx: Option<u64>,
+    /// Why it is not known whether a 16-bit x86 function returns a value,
+    /// or which.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unknown_return: Option<String>,
+    /// Why the callers of a 16-bit x86 function are not known to use the
+    /// value it computes and returns.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub leftover_return: Option<String>,
     /// A 16-bit x86 function or a callee of it has a software interrupt.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub interrupts: bool,
@@ -766,6 +774,8 @@ pub fn summarize(
                     // A pair (the pair-results layer) is a value whatever
                     // its low half is.
                     if returned_value(function, var, value)
+                        || (function.result_read
+                            && super::emit::returned(function, values).is_some())
                         || super::emit::pair_returned(function, values).is_some()
                     {
                         with_value += 1;
@@ -831,6 +841,8 @@ pub fn summarize(
         saved_vectors: None,
         unknown_params: None,
         unshown_dx: None,
+        unknown_return: None,
+        leftover_return: None,
         interrupts: false,
         unproven_return: None,
         loaded_segment_access: None,

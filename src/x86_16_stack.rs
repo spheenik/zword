@@ -136,7 +136,6 @@ impl Pushed {
 /// them.
 const SAVED: [usize; 4] = [BP, SI, DI, DS];
 
-/// Whether `root` is one of them.
 /// Whether what a `pop` wrote to its register is read.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum PoppedRead {
@@ -148,6 +147,7 @@ pub(crate) enum PoppedRead {
     Never,
 }
 
+/// Whether `root` is one of them.
 pub(crate) fn saved_register(root: &str) -> bool {
     ROOTS
         .iter()

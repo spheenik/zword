@@ -40,9 +40,11 @@ mod x86_16_ir;
 #[path = "x86_16_stack.rs"]
 mod x86_16_stack;
 pub(crate) use x86_16_frames::{
-    OwnStack as X86_16OwnStack, header_conventions as x86_16_header_conventions,
-    own_stack as x86_16_own_stack,
+    FrameUse as X86_16FrameUse, OwnStack as X86_16OwnStack, frame_use as x86_16_frame_use,
+    header_conventions as x86_16_header_conventions, own_stack as x86_16_own_stack,
 };
+pub(crate) use x86_16_interrupts::{ah_after as x86_16_ah_after, dos_input_bits};
+pub(crate) use x86_16_ir::direct_address;
 pub(crate) use x86_16_stack::{StackEvidence, evidence as x86_16_stack_evidence};
 #[path = "x86_32_ir.rs"]
 mod x86_32_ir;

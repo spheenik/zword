@@ -38,7 +38,7 @@ use super::hir::{ArgLoc, Function, IssueKind, Op, Target, Terminator, ValueId};
 use super::library_types::{BodyReturn, BodySignature};
 use super::pair_results::{A64Callers, A64Taken, SecondResult};
 use super::profile::ProfileId;
-use super::return_uses::{CallerIndex, UnreadResult};
+use super::return_uses::{CallerIndex, UnreadResult, x86_16};
 use super::ssa_build::{self, BuildOptions};
 
 /// Bounds of one callee's traversal: wrappers and argument checks are
@@ -1367,6 +1367,9 @@ pub struct StoredReads {
     /// The image's caller index (the return-types layer), built on first
     /// use; `Some(None)` when the image has none.
     callers: Mutex<Option<Option<Arc<CallerIndex>>>>,
+    /// The image's 16-bit x86 call index (`return_uses::x86_16`), built on
+    /// first use; `Some(None)` when the image has none.
+    x86_16_callers: Mutex<Option<Option<Arc<x86_16::Callers>>>>,
     /// Unread-result answers (the return-types layer), by entry.
     unread: Mutex<HashMap<u64, Option<Arc<UnreadResult>>>>,
     /// The image's AArch64 call index (the pair-results layer), built on
@@ -1537,6 +1540,7 @@ impl StoredReads {
             bodies: Mutex::new(HashMap::new()),
             signatures: Mutex::new(Partitions::default()),
             callers: Mutex::new(None),
+            x86_16_callers: Mutex::new(None),
             unread: Mutex::new(HashMap::new()),
             a64_callers: Mutex::new(None),
             a64_taken: Mutex::new(None),
@@ -2113,8 +2117,14 @@ impl StoredReads {
         {
             return known.clone();
         }
-        let index = self.caller_index()?;
-        let found = index.unread_result_without_float_calls(entry).map(Arc::new);
+        let image = self.image()?;
+        let found = if image.info.architecture == crate::ne::ARCHITECTURE {
+            Some(Arc::new(self.x86_16_result(image, entry)))
+        } else {
+            self.caller_index()?
+                .unread_result_without_float_calls(entry)
+                .map(Arc::new)
+        };
         if self.capture_failed() {
             // The index read its code from the capture, and a read failed:
             // the answer is not remembered (see `Image::capture_failure`).
@@ -2128,6 +2138,29 @@ impl StoredReads {
             unread.insert(entry, found.clone());
         }
         found
+    }
+
+    /// What the callers of a 16-bit x86 function do with its result.
+    fn x86_16_result(&self, image: &Image, entry: u64) -> UnreadResult {
+        use x86_16::ResultUse;
+        let kept = |kept| UnreadResult {
+            kept: Some(kept),
+            image_code_only: true,
+            ..UnreadResult::default()
+        };
+        let Some(callers) = self.x86_16_callers() else {
+            return kept(crate::decompile::return_uses::Kept::Unknown(
+                "the callers in this image are not read".to_owned(),
+            ));
+        };
+        match callers.result_use(image, entry) {
+            ResultUse::Unread(unread) => unread,
+            ResultUse::Read { .. } => kept(crate::decompile::return_uses::Kept::Read),
+            ResultUse::Unknown(why) => kept(crate::decompile::return_uses::Kept::Unknown(
+                why.note().to_owned(),
+            )),
+            ResultUse::Upper => kept(crate::decompile::return_uses::Kept::Upper),
+        }
     }
 
     /// As `unread_result` with the calls a floating-point result register
@@ -2199,6 +2232,13 @@ impl StoredReads {
     /// callers that ignore it does not read it (the source-structure layer,
     /// `CallerIndex::unread_result_handed_on`), read once per process.
     pub fn unread_result_handed_on(&self, entry: u64) -> Option<Arc<UnreadResult>> {
+        // The 16-bit index's one answer already counts what is handed on.
+        if self
+            .image()
+            .is_some_and(|image| image.info.architecture == crate::ne::ARCHITECTURE)
+        {
+            return self.unread_result(entry);
+        }
         if let Some(known) = self
             .unread_handed_on
             .lock()
@@ -2284,6 +2324,24 @@ impl StoredReads {
     fn capture_failed(&self) -> bool {
         self.image()
             .is_some_and(|image| image.capture_failure().is_some())
+    }
+
+    /// The image's 16-bit x86 call index, built once.
+    fn x86_16_callers(&self) -> Option<Arc<x86_16::Callers>> {
+        let mut callers = self
+            .x86_16_callers
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if let Some(known) = &*callers {
+            return known.clone();
+        }
+        let image = self.image()?;
+        let built = x86_16::Callers::build(image).map(Arc::new);
+        if image.capture_failure().is_some() {
+            return None;
+        }
+        *callers = Some(built.clone());
+        built
     }
 
     /// The image's caller index (the return-types layer), built once.

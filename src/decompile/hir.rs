@@ -178,6 +178,9 @@ pub enum IssueKind {
     /// to be one: `sp` is past a call or an instruction that is not lifted,
     /// or the return address may have been written (`x86_16_stack`).
     UnprovenReturn,
+    /// Nothing shows whether the 16-bit x86 function returns a value, or
+    /// which (`return_uses::judge_x86_16_result`).
+    UnknownReturn,
     /// A 16-bit x86 access whose address names no segment, after `ds` or `ss`
     /// may have been loaded with another selector (`x86_16_stack`).
     LoadedSegment,
@@ -1094,6 +1097,11 @@ pub struct Function {
     /// set, and such a return stays `return;`.
     #[serde(default, skip_serializing_if = "is_false")]
     pub explicit_entry_returns: bool,
+    /// A caller reads the result (16-bit x86, semantic profile bit 89): what
+    /// a return leaves in the integer return register is the result, whatever
+    /// left it there.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub result_read: bool,
     /// The call instructions of callees declared without a result whose
     /// leftover in the integer return register was made an unknown
     /// (`readable_declarations::forget_void_results`,

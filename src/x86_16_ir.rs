@@ -241,7 +241,7 @@ fn lift(
                     roots.full("cx"),
                     decrement,
                     zero_flag,
-                    direct_address(record, instruction),
+                    direct_address(record.address, instruction),
                 ),
             );
         }
@@ -1099,12 +1099,14 @@ fn counted_branch(instruction: &Instruction) -> Option<(bool, Option<bool>)> {
 /// graph and the IR agree on where the branch goes.
 fn direct_target(record: &InstructionRecord, instruction: &Instruction) -> ControlTarget {
     ControlTarget::Direct {
-        address: direct_address(record, instruction),
+        address: direct_address(record.address, instruction),
     }
 }
 
-fn direct_address(record: &InstructionRecord, instruction: &Instruction) -> u64 {
-    let base = record.address & !0xffff;
+/// The address a near branch of the instruction at `address` leads to, in
+/// the segment window of `address`.
+pub(crate) fn direct_address(address: u64, instruction: &Instruction) -> u64 {
+    let base = address & !0xffff;
     let target = instruction.near_branch_target();
     base | (target.wrapping_sub(base) & 0xffff)
 }
