@@ -168,7 +168,7 @@ mod tests {
                         let record = InstructionRecord {
                             address,
                             size: (hex.len() / 2) as u32,
-                            bytes: RecordBytes::from_hex(&(*hex).to_owned()).unwrap(),
+                            bytes: RecordBytes::from_hex(hex).unwrap(),
                             text: String::new(),
                             flow: Default::default(),
                             successors: smallvec::SmallVec::new(),
