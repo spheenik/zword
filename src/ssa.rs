@@ -2491,6 +2491,7 @@ mod tests {
             flags,
             direction_flag: false,
             memory,
+            x86_16: None,
         }
     }
 

@@ -22,7 +22,10 @@ use crate::analysis::{
 };
 use crate::decompile::summary::MAX_STACK_PARAMETERS;
 use crate::image::Image;
-use crate::ir::{ControlTarget, Effect, X86_16Callee, x86_16_effects, x86_16_own_stack};
+use crate::ir::{
+    ControlTarget, Effect, RegisterSlice, X86_16_ROOT_PREFIX, X86_16Callee, X86_16OwnStack,
+    x86_16_effects, x86_16_own_stack,
+};
 use crate::ne::NeRelocation;
 
 pub const CALLEE_STACK_WARNING_PREFIX: &str = "x86-16 callee stack: ";
@@ -91,9 +94,22 @@ pub struct CalleeSummary {
     pub reach_writes: bool,
     /// It returns, and `reach` is all it accesses there.
     pub listed: bool,
-    /// Its code may read a register that could pass an argument before
-    /// writing it. `None` where that was not looked at.
-    pub register_arguments: Option<bool>,
+    /// The registers that can pass an argument and that its code may read
+    /// before writing them. `None` where that was not looked at.
+    pub register_arguments: Option<RegisterReads>,
+    /// Its code, or a callee it judged, has a software interrupt.
+    pub interrupts: bool,
+}
+
+/// Bits of [`ARGUMENT_REGISTERS`] that a function may read before writing
+/// them.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct RegisterReads {
+    /// Read by its own instructions, or, of [`UNPRESERVED`], by a callee.
+    pub read: u16,
+    /// What a software interrupt of it may take. It is not passed up to a
+    /// caller, as what a handler reads is not known.
+    pub interrupt: u16,
 }
 
 impl CalleeSummary {
@@ -109,7 +125,10 @@ impl CalleeSummary {
             // looked at may take some.
             register_arguments: self
                 .register_arguments
-                .unwrap_or(matches!(self.stack, CalleeStack::Returns { .. })),
+                .map_or(matches!(self.stack, CalleeStack::Returns { .. }), |reads| {
+                    reads.read | reads.interrupt != 0
+                }),
+            interrupts: self.interrupts,
         }
     }
 
@@ -144,16 +163,14 @@ impl CalleeSummary {
         if self.uses_frame {
             words.push("uses-frame".to_owned());
         }
+        if self.interrupts {
+            words.push("interrupts".to_owned());
+        }
         if self.listed {
             words.push("listed".to_owned());
         }
-        if let Some(taken) = self.register_arguments {
-            let word = if taken {
-                "register-arguments"
-            } else {
-                "no-register-arguments"
-            };
-            words.push(word.to_owned());
+        if let Some(RegisterReads { read, interrupt }) = self.register_arguments {
+            words.push(format!("register-arguments={read},{interrupt}"));
         }
         if let Some(slot) = self.slot {
             words.push(format!("slot=0x{slot:x}"));
@@ -170,6 +187,17 @@ impl CalleeSummary {
             }
             None => None,
         };
+        let register_arguments = match words.last()?.strip_prefix("register-arguments=") {
+            Some(reads) => {
+                let (read, interrupt) = reads.split_once(',')?;
+                words.pop();
+                Some(RegisterReads {
+                    read: read.parse().ok()?,
+                    interrupt: interrupt.parse().ok()?,
+                })
+            }
+            None => None,
+        };
         let mut marked = |mark: &str| {
             let marked = words.last() == Some(&mark);
             if marked {
@@ -177,12 +205,8 @@ impl CalleeSummary {
             }
             marked
         };
-        let register_arguments = if marked("register-arguments") {
-            Some(true)
-        } else {
-            marked("no-register-arguments").then_some(false)
-        };
         let listed = marked("listed");
+        let interrupts = marked("interrupts");
         let uses_frame = marked("uses-frame");
         let reach_writes = marked("writes");
         let reach = match words.last()?.strip_prefix("reach=") {
@@ -239,6 +263,7 @@ impl CalleeSummary {
             reach_writes,
             listed,
             register_arguments,
+            interrupts,
         })
     }
 }
@@ -343,6 +368,7 @@ fn summary_of(stack: CalleeStack) -> CalleeSummary {
         reach_writes: false,
         listed: false,
         register_arguments: None,
+        interrupts: false,
     }
 }
 
@@ -495,7 +521,12 @@ fn classify(graph: &FunctionGraph, facts: &HashMap<u64, CalleeSummary>) -> Calle
     }) {
         return unknown_callee("limit");
     }
-    let (evidence, returns, calls_proven) = x86_16_own_stack(graph, facts);
+    let X86_16OwnStack {
+        evidence,
+        returns,
+        calls_proven,
+        service_inputs,
+    } = x86_16_own_stack(graph, facts);
     let uses_frame = evidence.uses_frame
         || graph
             .blocks
@@ -542,7 +573,13 @@ fn classify(graph: &FunctionGraph, facts: &HashMap<u64, CalleeSummary>) -> Calle
         reach,
         reach_writes,
         listed,
-        register_arguments: Some(reads_argument_register(graph, &evidence.passed)),
+        register_arguments: Some(argument_reads(
+            graph,
+            facts,
+            &evidence.passed,
+            &service_inputs,
+        )),
+        interrupts: evidence.interrupts,
         ..summary_of(stack)
     }
 }
@@ -587,12 +624,39 @@ fn register_bits(register: Register) -> u16 {
         .map_or(0, |&(_, bits)| bits)
 }
 
-/// Whether some path from the entry of `graph` reads one of
+/// The bits of [`ARGUMENT_REGISTERS`] of a slice of a register, none for one
+/// that passes no argument.
+fn slice_bits(slice: &RegisterSlice) -> u16 {
+    let bytes = match (slice.low_bit, slice.bits) {
+        (0, 8) => 1,
+        (8, 8) => 2,
+        _ => 3,
+    };
+    match slice.root.strip_prefix(X86_16_ROOT_PREFIX) {
+        Some("ax") => bytes,
+        Some("bx") => bytes << 2,
+        Some("cx") => bytes << 4,
+        Some("dx") => bytes << 6,
+        Some("si") => 256,
+        Some("di") => 512,
+        Some("es") => 1024,
+        _ => 0,
+    }
+}
+
+/// What some path from the entry of `graph` may read of
 /// [`ARGUMENT_REGISTERS`] before writing it. Pushing one is no read, as it
 /// saves the register or makes room, unless the push is one of `passed`, the
 /// pushes of a counted argument word, and the register one of
-/// [`UNPRESERVED`]. A software interrupt may read any.
-fn reads_argument_register(graph: &FunctionGraph, passed: &BTreeSet<u64>) -> bool {
+/// [`UNPRESERVED`]. A call reads what `facts` show its callee reads of those.
+/// A software interrupt may take any, or, at an address of `service_inputs`,
+/// the inputs of the DOS service it calls.
+fn argument_reads(
+    graph: &FunctionGraph,
+    facts: &HashMap<u64, CalleeSummary>,
+    passed: &BTreeSet<u64>,
+    service_inputs: &BTreeMap<u64, Vec<RegisterSlice>>,
+) -> RegisterReads {
     // By block, the registers some path to it has not written.
     let mut unwritten = HashMap::from([(graph.entry, 0x7ff_u16)]);
     let mut work = vec![graph.entry];
@@ -602,6 +666,7 @@ fn reads_argument_register(graph: &FunctionGraph, passed: &BTreeSet<u64>) -> boo
         .map(|block| (block.start, block))
         .collect();
     let mut info = InstructionInfoFactory::new();
+    let mut found = RegisterReads::default();
     while let Some(start) = work.pop() {
         let Some(block) = blocks.get(&start) else {
             continue;
@@ -640,9 +705,7 @@ fn reads_argument_register(graph: &FunctionGraph, passed: &BTreeSet<u64>) -> boo
             };
             if !clears {
                 for used in reads {
-                    if state & mask & register_bits(used.register()) != 0 {
-                        return true;
-                    }
+                    found.read |= state & mask & register_bits(used.register());
                 }
             }
             for used in used.used_registers() {
@@ -650,8 +713,19 @@ fn reads_argument_register(graph: &FunctionGraph, passed: &BTreeSet<u64>) -> boo
                     state &= !register_bits(used.register());
                 }
             }
-            if instruction.mnemonic() == Mnemonic::Int && state != 0 {
-                return true;
+            if instruction.mnemonic() == Mnemonic::Int {
+                let taken = service_inputs.get(&record.address).map_or(0x7ff, |inputs| {
+                    inputs
+                        .iter()
+                        .fold(0, |bits, input| bits | slice_bits(input))
+                });
+                found.interrupt |= state & taken;
+            }
+            if let Some(reads) = direct_callee(record)
+                .and_then(|target| facts.get(&target))
+                .and_then(|callee| callee.register_arguments)
+            {
+                found.read |= state & reads.read & UNPRESERVED;
             }
             // What a call or an interrupt leaves is its result.
             if matches!(
@@ -670,7 +744,7 @@ fn reads_argument_register(graph: &FunctionGraph, passed: &BTreeSet<u64>) -> boo
             }
         }
     }
-    false
+    found
 }
 
 /// Whether `instruction` has `bp` as an operand or in an address.

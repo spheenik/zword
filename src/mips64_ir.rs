@@ -890,6 +890,7 @@ impl Lifter {
                         flags: false,
                         direction_flag: false,
                         memory: false,
+                        x86_16: None,
                     },
                 ],
             )),

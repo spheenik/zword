@@ -946,7 +946,7 @@ These print where zword could not recover the meaning; a reader or a compiler mu
 
 | spelling | meaning |
 | --- | --- |
-| `__opaque("reason"[, memory])` | an instruction whose semantics are not modeled (`memory`: it may touch memory) |
+| `__opaque("reason"[, memory][, name=value...])` | an instruction whose semantics are not modeled (`memory`: it may touch memory; `name=value`: 16-bit x86 only, a register it reads, see [lifting](ne-16bit.md#lifting)) |
 | `__unknown_continuation(L_..., ...)` | control continues somewhere zword did not recover (the labels are candidates) |
 | `__jump_indirect(target); /* inferred: ... */` | a jump through a computed address |
 | `__jump_unrecovered(0x...)` | a jump to a target outside the recovered function |

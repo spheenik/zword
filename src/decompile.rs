@@ -1496,6 +1496,7 @@ fn render_instructions(
                     flags,
                     direction_flag,
                     memory,
+                    x86_16: _,
                 } => {
                     output.result.unknown(Some(instruction.address), reason);
                     let mut scope = registers.clone();

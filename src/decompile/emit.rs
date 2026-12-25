@@ -389,11 +389,16 @@ pub fn printed_operands(
         Op::CallResult { .. }
         | Op::Result { .. }
         | Op::Phi { .. }
-        | Op::OpaqueEffect { .. }
         | Op::Const(_)
         | Op::LiveIn(_)
         | Op::Unknown { .. }
         | Op::SlotAddr(_) => {}
+        Op::OpaqueEffect { x86_16, .. } => out.extend(
+            x86_16
+                .iter()
+                .flat_map(|x86_16| &x86_16.inputs)
+                .map(|&(_, value)| value),
+        ),
         Op::Load { addr, .. } => out.push(*addr),
         Op::Store { addr, v, .. } => out.extend([*addr, *v]),
         Op::Intrinsic { args, .. } => {
@@ -1564,10 +1569,18 @@ fn given_back(function: &Function, var: VarId, sp: VarId, slot: i64) -> bool {
     });
     // A loaded `ss` puts the slot the restore reads in another segment.
     let stack_moved = function.values.iter().any(|value| {
-        matches!(value.op, Op::OpaqueEffect { reason, .. }
-        if function.symbols.get(reason as usize).is_some_and(|reason| {
-            reason == crate::ir::x86_16_segment_loaded("ss")
-        }))
+        matches!(
+            &value.op,
+            Op::OpaqueEffect {
+                x86_16: Some(x86_16),
+                ..
+            } if matches!(
+                x86_16.kind,
+                crate::ir::X86_16EffectKind::SegmentLoaded {
+                    segment: crate::ir::X86_16Segment::Ss,
+                }
+            )
+        )
     });
     if overwritten || stack_moved {
         return false;

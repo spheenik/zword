@@ -24,7 +24,8 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use super::{
     BinaryOp, CallConvention, ControlTarget, Effect, EffectiveAddress, IrBlock, Location,
-    RegisterSlice, Value, X86_16Call, X86_16Callee, X86_16Opaque, X86_16Site,
+    RegisterSlice, Value, X86_16Call, X86_16Callee, X86_16EffectKind, X86_16Opaque, X86_16Segment,
+    X86_16Site,
 };
 
 /// What [`evidence`] found.
@@ -61,6 +62,8 @@ pub(crate) struct StackEvidence {
     /// A return that a value written to `dx` reaches and nothing reads, if
     /// there is one.
     pub unread_dx: Option<u64>,
+    /// It has a software interrupt, or calls a callee that has one.
+    pub interrupts: bool,
     /// The pushes that put an argument word on the stack for a call whose
     /// words are counted.
     pub passed: BTreeSet<u64>,
@@ -568,6 +571,30 @@ impl State {
         }
     }
 
+    /// Code that is not followed, a callee or what an interrupt runs, is
+    /// given the registers `given` and, with `pushed`, the words still
+    /// pushed. It may write through an address among them, or through one
+    /// that was out of sight before.
+    fn hand_out(&mut self, given: impl Fn(usize) -> bool, pushed: bool, found: &mut Findings) {
+        for index in 0..ROOTS.len() {
+            if given(index) {
+                self.hand_on(self.registers[index], found);
+            }
+        }
+        if pushed
+            && let Held::Stack {
+                at: top @ ..0,
+                relative: false,
+            } = self.registers[SP]
+        {
+            let words: Vec<Held> = self.slots.range(top..0).map(|(_, &held)| held).collect();
+            for held in words {
+                self.hand_on(held, found);
+            }
+        }
+        self.overwritten |= self.escaped;
+    }
+
     /// What a call does here: the arguments and the addresses handed on,
     /// the slots forgotten, the registers that survive and where `sp` is.
     /// A call that is not modelled is one of which nothing fixes how `sp`
@@ -586,6 +613,7 @@ impl State {
             (None, None) => (Default::default(), 0),
         };
         let probe = site.is_some_and(|site| site.probe);
+        found.interrupts |= callee.interrupts;
         found.pushed_at.insert(
             found.at,
             Pushes {
@@ -593,31 +621,18 @@ impl State {
                 words: self.words.clone(),
             },
         );
-        // An address in a register or in a word still pushed may be an
-        // argument.
-        if !probe {
-            for index in 0..ROOTS.len() {
-                if !matches!(index, SP | BP) {
-                    self.hand_on(self.registers[index], found);
-                }
-            }
-            if let Held::Stack {
-                at: top @ ..0,
-                relative: false,
-            } = self.registers[SP]
-            {
-                let pushed: Vec<Held> = self.slots.range(top..0).map(|(_, &held)| held).collect();
-                for held in pushed {
-                    self.hand_on(held, found);
-                }
-            }
-        }
         if callee.uses_frame {
             found.unknown("a callee uses the frame of its caller");
             found.uses_frame |= self.registers[BP].is_caller_frame();
-            self.hand_on(self.registers[BP], found);
         }
-        self.overwritten |= self.escaped;
+        // An address in a register or in a word still pushed may be an
+        // argument. The stack probe takes neither.
+        let given = |index| match index {
+            SP => false,
+            BP => callee.uses_frame,
+            _ => !probe,
+        };
+        self.hand_out(given, !probe, found);
         let exact = |held| match held {
             Held::Stack {
                 at,
@@ -863,6 +878,7 @@ struct Findings {
     changes: u8,
     unsure: bool,
     uses_frame: bool,
+    interrupts: bool,
     opaque_with_frame: Vec<u64>,
     pushed_at: BTreeMap<u64, Pushes>,
     popped_back: BTreeMap<u64, bool>,
@@ -1377,14 +1393,19 @@ fn step(
             // A software interrupt may read any register it changes, so a
             // stack address in one escapes and may be written through.
             Effect::BoundedOpaque {
-                reason, registers, ..
-            } if reason.starts_with(crate::ir::X86_16_INTERRUPT) => {
-                for (index, root) in ROOTS.iter().enumerate() {
-                    if registers.iter().any(|register| register == root) {
-                        let held = operands.before.registers[index];
-                        after.hand_on(held, operands.found);
-                        after.registers[index] = Held::Other;
-                    }
+                registers,
+                x86_16: Some(x86_16),
+                ..
+            } if matches!(x86_16.kind, X86_16EffectKind::Interrupt { .. }) => {
+                for slice in &x86_16.reads {
+                    operands.register(slice);
+                }
+                let named = |index: usize| registers.iter().any(|name| name == ROOTS[index]);
+                operands.found.interrupts = true;
+                // `int 10h` changes `bp` and writes nothing through it.
+                after.hand_out(|index| index != BP && named(index), true, operands.found);
+                for index in (0..ROOTS.len()).filter(|&index| named(index)) {
+                    after.registers[index] = Held::Other;
                 }
                 after.forget_exposed();
                 after.loaded[0] = true;
@@ -1393,8 +1414,17 @@ fn step(
             // A port or the interrupt flag: at most the register read
             // from the port changes.
             Effect::BoundedOpaque {
-                reason, registers, ..
-            } if crate::ir::x86_16_device(reason) => {
+                registers,
+                x86_16: Some(x86_16),
+                ..
+            } if matches!(
+                x86_16.kind,
+                X86_16EffectKind::Port | X86_16EffectKind::InterruptFlag
+            ) =>
+            {
+                for slice in &x86_16.reads {
+                    operands.register(slice);
+                }
                 for (index, root) in ROOTS.iter().enumerate() {
                     if registers.iter().any(|register| register == root) {
                         let held = operands.before.registers[index];
@@ -1406,12 +1436,15 @@ fn step(
             // through: `si` to read, `di` to read or, where the effect
             // writes memory, to store. How far it reaches is not known.
             Effect::BoundedOpaque {
-                reason,
                 registers,
                 memory,
+                x86_16: Some(x86_16),
                 ..
-            } if reason.starts_with(crate::ir::X86_16_STRING) => {
+            } if matches!(x86_16.kind, X86_16EffectKind::String { .. }) => {
                 let named = |index: usize| registers.iter().any(|name| name == ROOTS[index]);
+                for slice in &x86_16.reads {
+                    operands.register(slice);
+                }
                 for index in [SI, DI] {
                     let held = operands.before.registers[index];
                     if named(index) && held.is_stack_address() {
@@ -1422,7 +1455,14 @@ fn step(
                     }
                 }
                 // A source in the default segment.
-                if named(SI) && reason.contains("ds:si") && operands.before.loaded[0] {
+                let from_ds = matches!(
+                    x86_16.kind,
+                    X86_16EffectKind::String {
+                        source: Some(X86_16Segment::Ds),
+                        ..
+                    }
+                );
+                if from_ds && operands.before.loaded[0] {
                     operands.found.loaded_access.get_or_insert(address);
                 }
                 if *memory {
@@ -1541,13 +1581,9 @@ fn step(
             // The base of a loaded segment register: the write beside it
             // says what the stack needs to know.
             Effect::BoundedOpaque {
-                reason,
-                segment_bases,
+                x86_16: Some(x86_16),
                 ..
-            } if matches!(
-                segment_bases.as_slice(),
-                [segment] if reason == crate::ir::x86_16_segment_loaded(segment)
-            ) => {}
+            } if matches!(x86_16.kind, X86_16EffectKind::SegmentLoaded { .. }) => {}
             _ => opaque = true,
         }
     }
@@ -1782,6 +1818,7 @@ pub(crate) fn evidence(
             .iter()
             .find(|(write, _)| !found.dx_read.contains(write))
             .map(|(_, &at)| at),
+        interrupts: found.interrupts,
         conflict,
         changes: found.changes,
         unsure: found.unsure,

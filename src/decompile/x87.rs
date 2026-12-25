@@ -194,6 +194,7 @@ mod tests {
                 flags: false,
                 direction_flag: false,
                 memory: false,
+                x86_16: None,
             }];
         }
         assert_eq!(model_clearing(&mut ir), 2);
@@ -206,6 +207,7 @@ mod tests {
             flags: false,
             direction_flag: false,
             memory: false,
+            x86_16: None,
         }];
         assert_eq!(model_clearing(&mut ir), 0);
     }

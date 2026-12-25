@@ -329,7 +329,7 @@ impl Listing<'_> {
                 )
             }
             Op::Result { of, index } => format!("result{index}({})", self.name(*of)),
-            Op::OpaqueEffect { reason, memory } => {
+            Op::OpaqueEffect { reason, memory, .. } => {
                 let reason = function
                     .symbols
                     .get(*reason as usize)

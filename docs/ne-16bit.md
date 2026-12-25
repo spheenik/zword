@@ -81,31 +81,44 @@ where they exist:
 - `les` and `lds`: both words are read before either register is written.
 - `mul`, `div`, `idiv` and the one-operand `imul`, on `ax` or `dx:ax`. A
   multiply or divide by a register prints as a C operator where C computes it
-  exactly. A memory operand of the others is not shown.
+  exactly. The others name their operand, also where it is memory or `ah`,
+  `bh`, `ch` or `dh`.
 - `rol`, `ror`, `rcl`, `rcr`, with counts masked to 5 bits as from the 80186
-  on; an 8086 does not mask. A shift or rotate of memory by `cl` stays
-  unsupported.
+  on; an 8086 does not mask. `rcl` and `rcr` show their count and a memory
+  target. A shift or rotate of memory by `cl` stays unsupported.
 - `clc`, `stc`, `cmc`, `cld`, `std`, `xchg` with memory and `xlatb`.
-- `loop`, `loope`, `loopne` and `jcxz`, counting in `cx`.
+- `loop`, `loope`, `loopne` and `jcxz`, counting in `cx`. With the address-size
+  prefix, `loope` and `loopne` count in `ecx` and stay unsupported.
 
 Some instructions are bounded instead: each shows as an opaque statement that
 says which it is, and leaves the function partial.
 
 - `int n`: `ax`, `bx`, `cx`, `dx`, `si`, `di`, `ds`, `es`, the flags and
   memory are unknown after it. `sp`, `bp` and `ss` are assumed to be kept,
-  as DOS and BIOS services keep them, and the header says so. A stack address
-  in one of the registers escapes. `int 25h`, `26h` and `34h` to `3Fh` stay
+  as DOS and BIOS services keep them, and the header says so, also for a
+  function that only calls one with an interrupt. `int 10h` is the exception:
+  it reads `bp` and may change it. A stack address in one of the registers
+  escapes, and an interrupt given one, then or later, may have overwritten the
+  return address, as a call may. `int 25h`, `26h` and `34h` to `3Fh` stay
   unsupported.
-- `in`, `out`, `sti` and `cli`: memory is unknown, and after `in` so is `ax`.
+- `in`, `out`, `sti` and `cli`: memory is unknown, and after `in` so is `al`
+  or `ax`. A port access by `dx` reads `dx`.
 - `movs`, `stos`, `lods`, `scas` and `cmps`, also with `rep`, `repe` and
-  `repne`: the index registers, `cx` under a repeat prefix, `ax` for `lods`,
-  the flags for `scas` and `cmps` and memory for `movs` and `stos` are
+  `repne`: the index registers, `cx` under a repeat prefix, `al` or `ax` for
+  `lods`, the flags for `scas` and `cmps` and memory for `movs` and `stos` are
   unknown. Where `si` or `di` holds a stack address, the parameter list is
   unknown. A source in `ss` stays unsupported.
 
-An opaque statement names no inputs, so a register set up only for it, such as
-the service number in `ah` or the count of a `rep`, can be missing from the
-text.
+The statement shows the registers the instruction reads by name, as in
+`__opaque("port 0x40 is written", memory, al=0x36)`, and `df=1` where a string
+instruction is known to go downwards. What an interrupt reads is not known. For
+`int 21h` with a service number in `ah` that is constant at the site and one of
+those in `DOS_SERVICES` (`src/x86_16_interrupts.rs`), the documented inputs of
+that service are shown. For every other interrupt the statement shows those of
+`ax`, `bx`, `cx`, `dx`, `si`, `di`, `ds` and `es` (and `bp` for `int 10h`)
+that the function has set since its entry and since the last call or
+interrupt. A register it was entered with is not shown, though the service may
+read it.
 
 Left unsupported, each as an explicit opaque effect: `iret`, far transfers
 without a relocation record, indirect far transfers, `ins`/`outs`, `lock`
@@ -363,12 +376,19 @@ caller removes and one of the others is missing, they may be an earlier call's
 whose removal was left to this one, and nothing is shown either.
 
 A callee that may read `ax`, `bx`, `cx`, `dx`, `si`, `di` or `es` before
-writing it, or raises a software interrupt before writing them all, is taken
-to have arguments in registers. Its calls show the stack words followed by
+writing it, or raises a software interrupt that may take one of them that is
+not yet written, is taken to have arguments in registers. Its calls show the stack words followed by
 `/* , more arguments unknown */`, and the function stays partial. A push of
 `ax`, `bx`, `cx`, `dx` or `es` is counted as a read where the pushed word is an
 argument of a call whose words are counted; any other push of a register saves
-it or makes room. What the callees of a callee read is not followed. A callee
+it or makes room. A read of `ax`, `bx`, `cx`, `dx` or `es` by a direct callee
+of that callee counts too where the callee has not written the register before
+the call, as far down as callees are looked at; `si` and `di`, which a callee
+preserves by convention, are not passed up. What an interrupt may take is not
+passed up either, as what a handler reads is not known. `int 21h` with a
+constant service number in `ah` that is listed in `DOS_SERVICES`
+(`src/x86_16_interrupts.rs`) may take that service's documented inputs only;
+any other interrupt may take every one of the registers. A callee
 that is called through a pointer, imported or not listed is
 assumed to take its arguments on the stack only. Where a call rests
 on its caller's cleanup, the `// assumes:` line says so.

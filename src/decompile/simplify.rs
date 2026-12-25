@@ -545,6 +545,7 @@ impl<'a> Cx<'a> {
             Op::Call(_) => Op::OpaqueEffect {
                 reason: 0,
                 memory: true,
+                x86_16: None,
             },
             op => op.clone(),
         };

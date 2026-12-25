@@ -4809,6 +4809,28 @@ impl Printer<'_> {
                     self.operand(line, arg, TERNARY + 1);
                 }
             }
+            // A 16-bit x86 rotate through carry: neither its count nor a
+            // memory operand is among the registers read.
+            if self.summary.x86_16
+                && let Effect::X86RotateCarry {
+                    destination,
+                    count,
+                    bits,
+                    ..
+                } = effect.as_ref()
+            {
+                if matches!(destination, Location::Memory { .. }) {
+                    let target = IrValue::Read {
+                        location: Box::new(destination.clone()),
+                    };
+                    if self.source_operand_as(line, &target, *bits, reads, args, !first, "dst=") {
+                        first = false;
+                    }
+                }
+                if self.source_operand_as(line, count, 8, reads, args, !first, "count=") {
+                    first = false;
+                }
+            }
         }
         if let Effect::Aarch64PointerAuth {
             modifier2: Some(second),
@@ -5049,8 +5071,29 @@ impl Printer<'_> {
         };
         let whole = |slice: &RegisterSlice| slice.low_bit == 0 && slice.bits == 64;
         let mut first = true;
+        let x86_16 = self.summary.x86_16;
         match source {
+            IrValue::Constant { value, .. } if x86_16 => {
+                if separate {
+                    line.text.push_str(", ");
+                }
+                line.text.push_str(label);
+                line.text.push_str(&literal(u128::from(*value)));
+                first = false;
+            }
             IrValue::Read { location } => match location.as_ref() {
+                // AH, BH, CH or DH.
+                Location::Register { slice } if x86_16 && slice.low_bit == 8 => {
+                    if let Some(arg) = read_of(&register(slice)) {
+                        if separate {
+                            line.text.push_str(", ");
+                        }
+                        let _ = write!(line.text, "{label}({})(", type_name(bits));
+                        self.operand(line, arg, SHIFT);
+                        line.text.push_str(" >> 8)");
+                        first = false;
+                    }
+                }
                 Location::Register { slice } if slice.low_bit == 0 => {
                     if let Some(arg) = read_of(&register(slice)) {
                         if separate {
@@ -5158,6 +5201,66 @@ impl Printer<'_> {
                                 line.text.push(')');
                             }
                         }
+                        first = false;
+                    }
+                }
+                Location::Memory { address, .. } if x86_16 && address.address_bits == 16 => {
+                    let segment = address.segment.as_ref().map(|segment| {
+                        read_of(&Variable::SegmentBase {
+                            segment: segment.clone(),
+                        })
+                    });
+                    let base = address.base.as_ref().map(|s| read_of(&register(s)));
+                    let index = address.index.as_ref().map(|s| read_of(&register(s)));
+                    if [segment, base, index]
+                        .iter()
+                        .all(|part| *part != Some(None))
+                    {
+                        if separate {
+                            line.text.push_str(", ");
+                        }
+                        let _ = write!(line.text, "{label}*({}*)(", type_name(bits));
+                        if let Some(linear) = address.linear_bits {
+                            let _ = write!(line.text, "({})(", type_name(u16::from(linear)));
+                        }
+                        if let Some(segment) = segment.flatten() {
+                            self.operand(line, segment, ADD);
+                            line.text.push_str(" + ");
+                        }
+                        let registers: Vec<_> =
+                            [base, index].into_iter().flatten().flatten().collect();
+                        let displacement = address.displacement;
+                        match registers.as_slice() {
+                            [] => {
+                                let fixed = address
+                                    .absolute
+                                    .unwrap_or(0)
+                                    .wrapping_add_signed(displacement);
+                                line.text.push_str(&literal(u128::from(fixed & 0xffff)));
+                            }
+                            &[register] if displacement == 0 => {
+                                self.operand(line, register, ADD + 1);
+                            }
+                            _ => {
+                                line.text.push_str("(uint16_t)(");
+                                for (at, &register) in registers.iter().enumerate() {
+                                    if at > 0 {
+                                        line.text.push_str(" + ");
+                                    }
+                                    self.operand(line, register, ADD + 1);
+                                }
+                                if displacement != 0 {
+                                    let sign = if displacement < 0 { '-' } else { '+' };
+                                    let magnitude = u128::from(displacement.unsigned_abs());
+                                    let _ = write!(line.text, " {sign} {}", literal(magnitude));
+                                }
+                                line.text.push(')');
+                            }
+                        }
+                        if address.linear_bits.is_some() {
+                            line.text.push(')');
+                        }
+                        line.text.push(')');
                         first = false;
                     }
                 }
@@ -5432,15 +5535,22 @@ impl Printer<'_> {
                 self.operand(&mut line, *argument, TERNARY + 1);
                 line.text.push(')');
             }
-            Op::OpaqueEffect { reason, memory } => {
+            Op::OpaqueEffect {
+                reason,
+                memory,
+                x86_16,
+            } => {
+                let inputs = x86_16.as_ref().map_or(&[][..], |x86_16| &x86_16.inputs);
                 let reason = function
                     .symbols
                     .get(*reason as usize)
                     .map_or("", String::as_str)
                     .replace(['"', '\\', '\n', '\r'], " ");
+                // Without arguments it is one token.
                 let text = format!(
-                    "__opaque(\"{reason}\"{})",
-                    if *memory { ", memory" } else { "" }
+                    "__opaque(\"{reason}\"{}{}",
+                    if *memory { ", memory" } else { "" },
+                    if inputs.is_empty() { ")" } else { "" }
                 );
                 self.token(
                     &mut line,
@@ -5449,6 +5559,17 @@ impl Printer<'_> {
                     value.origin,
                     Basis::Unknown,
                 );
+                for &(name, input) in inputs {
+                    let name = function
+                        .symbols
+                        .get(name as usize)
+                        .map_or("", String::as_str);
+                    let _ = write!(line.text, ", {name}=");
+                    self.operand(&mut line, input, TERNARY + 1);
+                }
+                if !inputs.is_empty() {
+                    line.text.push(')');
+                }
             }
             Op::Intrinsic { name, .. } => {
                 let Some(IntrinsicDef::Effect { .. }) = function.intrinsics.get(*name as usize)
@@ -5574,7 +5695,7 @@ impl Printer<'_> {
         let notes: Vec<ValueId> = self.condensed.notes_on(host).collect();
         for value in notes {
             let source = self.function.value(value);
-            let Op::OpaqueEffect { reason, memory } = source.op else {
+            let Op::OpaqueEffect { reason, memory, .. } = source.op else {
                 continue;
             };
             let reason = self
@@ -8689,12 +8810,7 @@ impl Printer<'_> {
         {
             parts.push(super::x86_16_params::ASSUMPTION.to_owned());
         }
-        if self
-            .function
-            .symbols
-            .iter()
-            .any(|reason| reason.starts_with(crate::ir::X86_16_INTERRUPT))
-        {
+        if self.summary.interrupts {
             parts.push(super::x86_16_params::INTERRUPT_ASSUMPTION.to_owned());
         }
         if !parts.is_empty() {

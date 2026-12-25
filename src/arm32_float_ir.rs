@@ -250,6 +250,7 @@ fn bounded(effects: &[Effect]) -> Lifted {
             flags: false,
             direction_flag: false,
             memory,
+            x86_16: None,
         }],
     )
 }
@@ -1331,6 +1332,7 @@ mod tests {
                     flags: false,
                     direction_flag: false,
                     memory,
+                    x86_16: None,
                 }],
                 "{hex}"
             );
@@ -1690,6 +1692,7 @@ mod tests {
                     flags: false,
                     direction_flag: false,
                     memory: false,
+                    x86_16: None,
                 }],
                 "{hex}"
             );

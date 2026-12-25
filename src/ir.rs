@@ -33,12 +33,15 @@ mod arm32_ir;
 mod mips_delay;
 #[path = "x86_16_frames.rs"]
 mod x86_16_frames;
+#[path = "x86_16_interrupts.rs"]
+mod x86_16_interrupts;
 #[path = "x86_16_ir.rs"]
 mod x86_16_ir;
 #[path = "x86_16_stack.rs"]
 mod x86_16_stack;
 pub(crate) use x86_16_frames::{
-    header_conventions as x86_16_header_conventions, own_stack as x86_16_own_stack,
+    OwnStack as X86_16OwnStack, header_conventions as x86_16_header_conventions,
+    own_stack as x86_16_own_stack,
 };
 pub(crate) use x86_16_stack::{StackEvidence, evidence as x86_16_stack_evidence};
 #[path = "x86_32_ir.rs"]
@@ -169,32 +172,88 @@ pub(crate) const ARM32_PROFILING_CLOBBER: &str = "registers a profiling entry ma
 /// afterwards. That is a rule of the write, which is modeled, so it is no
 /// issue of the instruction. For `ds` and `ss` memory is unknown too and the
 /// reason prints as a statement; an `es` base is told apart by its name.
-pub(crate) fn x86_16_segment_loaded(segment: &str) -> &'static str {
+pub(crate) fn x86_16_segment_loaded(segment: X86_16Segment) -> &'static str {
     match segment {
-        "es" => "es is loaded: es_base changes",
-        "ds" => "ds is loaded: ds_base changes",
+        X86_16Segment::Es => "es is loaded: es_base changes",
+        X86_16Segment::Ds => "ds is loaded: ds_base changes",
         _ => "ss is loaded: ss_base changes",
     }
 }
 
-/// How the reason of the bounded effect of a 16-bit x86 software interrupt
-/// begins.
-pub(crate) const X86_16_INTERRUPT: &str = "software interrupt ";
-
 /// The reason of the bounded effect of INT `number` in 16-bit x86 code.
 pub(crate) fn x86_16_interrupt(number: u8) -> String {
-    format!("{X86_16_INTERRUPT}{number:02x}h runs code that is not analysed")
+    format!("software interrupt {number:02x}h runs code that is not analysed")
 }
 
-/// Whether `reason` is that of the bounded effect of IN, OUT, STI or CLI in
-/// 16-bit x86 code.
-pub(crate) fn x86_16_device(reason: &str) -> bool {
-    reason.starts_with("port ") || reason.starts_with("interrupts are ")
+/// What a bounded effect of 16-bit x86 code is, and what it reads (profile
+/// bit 89). The reason beside it is the text that prints; nothing is read
+/// out of that text.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct X86_16Effect {
+    pub kind: X86_16EffectKind,
+    /// The registers the instruction reads. What the code an interrupt runs
+    /// reads is not known: for one, these are the registers it is shown to
+    /// take, see `documented`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub reads: Vec<RegisterSlice>,
+    /// It reads DF.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub reads_direction_flag: bool,
+    /// An STD of the function has set the DF it reads.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub downwards: bool,
+    /// `reads` are the documented inputs of the interrupt's service, not
+    /// only the registers the function set for it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub documented: bool,
+    /// Of `ax`, which it changes, only `al` is written.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub keeps_ah: bool,
 }
 
-/// How the reason of the bounded effect of a 16-bit x86 string instruction
-/// begins.
-pub(crate) const X86_16_STRING: &str = "string instruction ";
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum X86_16EffectKind {
+    /// INT `number`.
+    Interrupt { number: u8 },
+    /// IN or OUT.
+    Port,
+    /// STI or CLI.
+    InterruptFlag,
+    /// MOVS, STOS, LODS, SCAS or CMPS.
+    String {
+        op: X86StringOp,
+        /// The segment of the `si` operand, where there is one.
+        source: Option<X86_16Segment>,
+        repeat: bool,
+    },
+    /// A write to a segment register changed its segment's base.
+    SegmentLoaded { segment: X86_16Segment },
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum X86_16Segment {
+    Es,
+    Cs,
+    Ds,
+    Ss,
+    Fs,
+    Gs,
+}
+
+impl X86_16Segment {
+    pub(crate) fn name(self) -> &'static str {
+        match self {
+            Self::Es => "es",
+            Self::Cs => "cs",
+            Self::Ds => "ds",
+            Self::Ss => "ss",
+            Self::Fs => "fs",
+            Self::Gs => "gs",
+        }
+    }
+}
 
 pub use crate::x86_32_abi::{I386Basis, I386Call, I386Kind};
 
@@ -2084,6 +2143,10 @@ pub struct X86_16Callee {
     /// A stored value that does not say is taken to read them.
     #[serde(default = "may_take_register_arguments")]
     pub register_arguments: bool,
+    /// It, or a callee of it that was judged, has a software interrupt, so
+    /// what is concluded from it assumes what interrupts keep.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub interrupts: bool,
 }
 
 fn may_take_register_arguments() -> bool {
@@ -3787,6 +3850,9 @@ pub enum Effect {
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         direction_flag: bool,
         memory: bool,
+        /// What a bounded effect of 16-bit x86 code is (profile bit 89).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        x86_16: Option<Box<X86_16Effect>>,
     },
     /// A64 pointer authentication (FEAT_PAuth), from IR schema 33. `Sign`
     /// inserts a pointer authentication code computed from the pointer,

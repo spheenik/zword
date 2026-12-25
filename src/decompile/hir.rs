@@ -586,6 +586,16 @@ impl RetLoc {
     }
 }
 
+/// What the statement of a bounded effect of 16-bit x86 code says beyond its
+/// reason.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct X86_16Statement {
+    pub kind: crate::ir::X86_16EffectKind,
+    /// The registers it reads, by name, and `df` where it goes downwards.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub inputs: Vec<(Symbol, ValueId)>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub enum Op {
     /// An integer constant of the value's width.
@@ -703,6 +713,9 @@ pub enum Op {
     OpaqueEffect {
         reason: Symbol,
         memory: bool,
+        /// The kind of a bounded effect of 16-bit x86 code.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        x86_16: Option<Box<X86_16Statement>>,
     },
 }
 
@@ -715,11 +728,11 @@ impl Op {
     /// Visit every value this operation reads.
     pub fn for_each_operand(&self, mut visit: impl FnMut(ValueId)) {
         match self {
-            Self::Const(_)
-            | Self::LiveIn(_)
-            | Self::Unknown { .. }
-            | Self::SlotAddr(_)
-            | Self::OpaqueEffect { .. } => {}
+            Self::Const(_) | Self::LiveIn(_) | Self::Unknown { .. } | Self::SlotAddr(_) => {}
+            Self::OpaqueEffect { x86_16, .. } => x86_16
+                .iter()
+                .flat_map(|x86_16| &x86_16.inputs)
+                .for_each(|&(_, value)| visit(value)),
             Self::Phi { inputs, .. } => inputs.iter().for_each(|&(_, value)| visit(value)),
             Self::Bin(_, a, b) | Self::Cmp { a, b, .. } => {
                 visit(*a);
@@ -775,11 +788,11 @@ impl Op {
     pub fn map_operands(&mut self, mut map: impl FnMut(ValueId) -> ValueId) {
         let mut apply = |value: &mut ValueId| *value = map(*value);
         match self {
-            Self::Const(_)
-            | Self::LiveIn(_)
-            | Self::Unknown { .. }
-            | Self::SlotAddr(_)
-            | Self::OpaqueEffect { .. } => {}
+            Self::Const(_) | Self::LiveIn(_) | Self::Unknown { .. } | Self::SlotAddr(_) => {}
+            Self::OpaqueEffect { x86_16, .. } => x86_16
+                .iter_mut()
+                .flat_map(|x86_16| &mut x86_16.inputs)
+                .for_each(|(_, value)| apply(value)),
             Self::Phi { inputs, .. } => inputs.iter_mut().for_each(|(_, value)| apply(value)),
             Self::Bin(_, a, b) | Self::Cmp { a, b, .. } => {
                 apply(a);

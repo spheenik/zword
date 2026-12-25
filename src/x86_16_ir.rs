@@ -14,8 +14,9 @@ use iced_x86::{
 use super::{
     BinaryOp, ControlTarget, Effect, EffectiveAddress, EffectiveAddressParts, FlagRule,
     InstructionIr, LiftStatus, Location, RegisterSlice, SelectCondition, Value, X86_16Call,
-    X86BitCountOp, X86Registers, X86StringOp, binary, binary_constant, decode_hex_into,
-    location_bits, opaque, operand_immediate, read, unsupported, x86_core,
+    X86_16Effect, X86_16EffectKind, X86_16Segment, X86BitCountOp, X86Registers, X86StringOp,
+    binary, binary_constant, decode_hex_into, location_bits, opaque, operand_immediate, read,
+    unsupported, x86_core,
 };
 use crate::analysis::InstructionRecord;
 
@@ -246,7 +247,10 @@ fn lift(
         }
         FlowControl::ConditionalBranch
             if instruction.condition_code() != ConditionCode::None
-                && instruction.op0_kind() == OpKind::NearBranch16 =>
+                && instruction.op0_kind() == OpKind::NearBranch16
+                // LOOPE and LOOPNE that count in ECX have the condition
+                // code of a conditional jump, but are not one.
+                && !(roots.frames && instruction.is_loopcc()) =>
         {
             return (
                 LiftStatus::Exact,
@@ -390,16 +394,27 @@ fn lift(
 /// BIOS services hand the stack and `bp` back as they found them, which is
 /// assumed.
 fn interrupt(number: u8, roots: Roots) -> Effect {
+    // The video services hand back pointers in `es:bp`.
+    let frame = (number == 0x10).then_some("bp");
     Effect::BoundedOpaque {
         reason: crate::ir::x86_16_interrupt(number),
         registers: ["ax", "bx", "cx", "dx", "si", "di", "ds", "es"]
             .into_iter()
+            .chain(frame)
             .map(|name| roots.name(name).to_owned())
             .collect(),
         segment_bases: vec!["ds".to_owned(), "es".to_owned()],
         flags: true,
         direction_flag: true,
         memory: true,
+        x86_16: Some(Box::new(X86_16Effect {
+            kind: X86_16EffectKind::Interrupt { number },
+            reads: Vec::new(),
+            reads_direction_flag: false,
+            downwards: false,
+            documented: false,
+            keeps_ah: false,
+        })),
     }
 }
 
@@ -414,11 +429,34 @@ fn device(instruction: &Instruction, roots: Roots) -> Option<Effect> {
             "port dx".to_owned()
         }
     };
-    let (reason, written) = match instruction.mnemonic() {
-        Mnemonic::In => (format!("{} is read", port(1)), Some("ax")),
-        Mnemonic::Out => (format!("{} is written", port(0)), None),
-        Mnemonic::Sti => ("interrupts are enabled".to_owned(), None),
-        Mnemonic::Cli => ("interrupts are disabled".to_owned(), None),
+    // The port number in `dx`, where it is not an immediate.
+    let dx = |operand| (instruction.op_kind(operand) == OpKind::Register).then(|| roots.full("dx"));
+    let data = |operand| register_slice(roots, instruction.op_register(operand));
+    let (kind, reason, written, reads) = match instruction.mnemonic() {
+        Mnemonic::In => (
+            X86_16EffectKind::Port,
+            format!("{} is read", port(1)),
+            Some("ax"),
+            dx(1).into_iter().collect(),
+        ),
+        Mnemonic::Out => (
+            X86_16EffectKind::Port,
+            format!("{} is written", port(0)),
+            None,
+            dx(0).into_iter().chain(data(1)).collect(),
+        ),
+        Mnemonic::Sti => (
+            X86_16EffectKind::InterruptFlag,
+            "interrupts are enabled".to_owned(),
+            None,
+            Vec::new(),
+        ),
+        Mnemonic::Cli => (
+            X86_16EffectKind::InterruptFlag,
+            "interrupts are disabled".to_owned(),
+            None,
+            Vec::new(),
+        ),
         _ => return None,
     };
     Some(Effect::BoundedOpaque {
@@ -431,6 +469,15 @@ fn device(instruction: &Instruction, roots: Roots) -> Option<Effect> {
         flags: false,
         direction_flag: false,
         memory: true,
+        x86_16: Some(Box::new(X86_16Effect {
+            kind,
+            reads,
+            reads_direction_flag: false,
+            downwards: false,
+            documented: false,
+            keeps_ah: instruction.mnemonic() == Mnemonic::In
+                && instruction.op0_register() == Register::AL,
+        })),
     })
 }
 
@@ -459,24 +506,56 @@ fn string(instruction: &Instruction, roots: Roots) -> Option<Effect> {
         _ => return None,
     };
     let source = match instruction.segment_prefix() {
-        Register::CS => "cs",
-        Register::ES => "es",
+        Register::CS => X86_16Segment::Cs,
+        Register::ES => X86_16Segment::Es,
         // A source in the stack segment may be a word of the frame.
         Register::SS => return None,
-        Register::FS => "fs",
-        Register::GS => "gs",
-        _ => "ds",
+        Register::FS => X86_16Segment::Fs,
+        Register::GS => X86_16Segment::Gs,
+        _ => X86_16Segment::Ds,
     };
-    let (access, names): (_, &[_]) = match op {
-        X86StringOp::Move => (format!("copies {source}:si to es:di"), &["si", "di"]),
-        X86StringOp::Store => ("stores at es:di".to_owned(), &["di"]),
-        X86StringOp::Load => (format!("loads from {source}:si"), &["ax", "si"]),
-        X86StringOp::Scan => ("compares with es:di".to_owned(), &["di"]),
-        X86StringOp::Compare => (format!("compares {source}:si with es:di"), &["si", "di"]),
+    let from = source.name();
+    // The registers that move on or are loaded, and those only read.
+    let (access, names, only_read): (_, &[_], &[_]) = match op {
+        X86StringOp::Move => (
+            format!("copies {from}:si to es:di"),
+            &["si", "di"],
+            &[from, "es"],
+        ),
+        X86StringOp::Store => ("stores at es:di".to_owned(), &["di"], &["es"]),
+        X86StringOp::Load => (format!("loads from {from}:si"), &["ax", "si"], &[from]),
+        X86StringOp::Scan => ("compares with es:di".to_owned(), &["di"], &["es"]),
+        X86StringOp::Compare => (
+            format!("compares {from}:si with es:di"),
+            &["si", "di"],
+            &[from, "es"],
+        ),
     };
+    // STOS and SCAS read the accumulator, at the element's width; LODS only
+    // loads it.
+    let accumulator = matches!(op, X86StringOp::Store | X86StringOp::Scan).then(|| RegisterSlice {
+        root: roots.name("ax").into(),
+        low_bit: 0,
+        bits: element_bits as u8,
+    });
+    let reads = accumulator
+        .into_iter()
+        .chain(
+            names
+                .iter()
+                .filter(|&&name| name != "ax")
+                .chain(only_read)
+                .chain(repeated.then_some(&"cx"))
+                .map(|&name| roots.full(name)),
+        )
+        .collect();
+    let has_source = matches!(
+        op,
+        X86StringOp::Move | X86StringOp::Load | X86StringOp::Compare
+    );
     let mnemonic = format!("{:?}", instruction.mnemonic()).to_lowercase();
     Some(Effect::BoundedOpaque {
-        reason: format!("{}{prefix}{mnemonic} {access}", crate::ir::X86_16_STRING),
+        reason: format!("string instruction {prefix}{mnemonic} {access}"),
         registers: names
             .iter()
             .chain(repeated.then_some(&"cx"))
@@ -486,6 +565,18 @@ fn string(instruction: &Instruction, roots: Roots) -> Option<Effect> {
         flags: op.compares(),
         direction_flag: false,
         memory: matches!(op, X86StringOp::Move | X86StringOp::Store),
+        x86_16: Some(Box::new(X86_16Effect {
+            kind: X86_16EffectKind::String {
+                op,
+                source: has_source.then_some(source),
+                repeat: repeated,
+            },
+            reads,
+            reads_direction_flag: true,
+            downwards: false,
+            documented: false,
+            keeps_ah: op == X86StringOp::Load && element_bits == 8,
+        })),
     })
 }
 
@@ -495,14 +586,14 @@ fn string(instruction: &Instruction, roots: Roots) -> Option<Effect> {
 /// number. `ds` and `ss` are also the segments of accesses whose address
 /// names none, so after a write to one of them memory is unknown too.
 fn load_segment_bases(effects: &mut Vec<Effect>, roots: Roots) {
-    let loaded: Vec<&str> = ["es", "ds", "ss"]
+    let loaded: Vec<X86_16Segment> = [X86_16Segment::Es, X86_16Segment::Ds, X86_16Segment::Ss]
         .into_iter()
         .filter(|segment| {
             effects.iter().any(|effect| {
                 matches!(
                     effect,
                     Effect::Write { destination: Location::Register { slice }, .. }
-                        if slice.root == roots.name(segment)
+                        if slice.root == roots.name(segment.name())
                 )
             })
         })
@@ -510,10 +601,18 @@ fn load_segment_bases(effects: &mut Vec<Effect>, roots: Roots) {
     effects.extend(loaded.into_iter().map(|segment| Effect::BoundedOpaque {
         reason: crate::ir::x86_16_segment_loaded(segment).to_owned(),
         registers: Vec::new(),
-        segment_bases: vec![segment.to_owned()],
+        segment_bases: vec![segment.name().to_owned()],
         flags: false,
         direction_flag: false,
-        memory: segment != "es",
+        memory: segment != X86_16Segment::Es,
+        x86_16: Some(Box::new(X86_16Effect {
+            kind: X86_16EffectKind::SegmentLoaded { segment },
+            reads: Vec::new(),
+            reads_direction_flag: false,
+            downwards: false,
+            documented: false,
+            keeps_ah: false,
+        })),
     }));
 }
 

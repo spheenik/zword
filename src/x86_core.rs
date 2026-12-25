@@ -818,6 +818,7 @@ fn lift_syscall() -> (LiftStatus, Vec<Effect>) {
                 flags: true,
                 direction_flag: true,
                 memory: true,
+                x86_16: None,
             },
         ],
     )
@@ -1011,6 +1012,7 @@ pub(super) fn bounded_opaque(instruction: &Instruction, reason: &str) -> (LiftSt
             flags: modified & ARITHMETIC_FLAGS != 0,
             direction_flag: modified & RflagsBits::DF != 0,
             memory,
+            x86_16: None,
         }],
     )
 }

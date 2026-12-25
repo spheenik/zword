@@ -1858,6 +1858,7 @@ fn unmodelled(instruction: &Insn) -> (LiftStatus, Vec<Effect>) {
             flags: false,
             direction_flag: false,
             memory,
+            x86_16: None,
         }],
     )
 }

@@ -100,6 +100,9 @@ pub struct FunctionSummary {
     /// does (16-bit x86).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub unshown_dx: Option<u64>,
+    /// A 16-bit x86 function or a callee of it has a software interrupt.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub interrupts: bool,
     /// A 16-bit x86 return that is not proven to be one, if there is one
     /// (`x86_16_params`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -828,6 +831,7 @@ pub fn summarize(
         saved_vectors: None,
         unknown_params: None,
         unshown_dx: None,
+        interrupts: false,
         unproven_return: None,
         loaded_segment_access: None,
         x86_16: false,

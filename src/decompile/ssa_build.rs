@@ -35,7 +35,8 @@ use super::eval::{mask, right_is_count, root_bits};
 use super::hir::{
     Arg, ArgLoc, Assumption, AssumptionKind, Block, BlockId, BlockKind, CallSite, Class, CondCode,
     Fate, Flag, Function, Insn, IntrinsicDef, IntrinsicId, Issue, IssueKind, MAX_ISSUES, Op, Pred,
-    RetLoc, Status, Symbol, Target, Terminator, ValueId, ValueOp, Var, VarId, X86Cc,
+    RetLoc, Status, Symbol, Target, Terminator, ValueId, ValueOp, Var, VarId, X86_16Statement,
+    X86Cc,
 };
 use super::id_hash::{IdMap, InputMap};
 use super::limits::{
@@ -353,17 +354,13 @@ fn modeled_clobber(effect: &Effect) -> bool {
         || matches!(
             effect,
             Effect::BoundedOpaque {
-                reason,
                 registers,
-                segment_bases,
                 flags: false,
                 direction_flag: false,
+                x86_16: Some(x86_16),
                 ..
             } if registers.is_empty()
-                && matches!(
-                    segment_bases.as_slice(),
-                    [segment] if reason == crate::ir::x86_16_segment_loaded(segment)
-                )
+                && matches!(x86_16.kind, crate::ir::X86_16EffectKind::SegmentLoaded { .. })
         )
 }
 
@@ -466,6 +463,7 @@ fn only_a_matching_partial_ldg_bounds_the_unknown_tag() {
         flags: false,
         direction_flag: false,
         memory: false,
+        x86_16: None,
     };
     let mut other = valid.clone();
     other.effects = vec![bounded.clone()];
@@ -909,6 +907,8 @@ trait Sink {
     fn var(&mut self, variable: &Variable) -> Result<VarId, Stop>;
     fn register(&mut self, root: &str) -> Result<VarId, Stop>;
     fn read(&mut self, var: VarId) -> Result<Val, Stop>;
+    /// What the current instruction leaves in `var`, which is not modelled.
+    fn unknown(&mut self, var: VarId) -> Result<Val, Stop>;
     /// Read after the MIPS-I slot, before transferring to the callee.
     fn read_after_slot(&mut self, var: VarId) -> Result<Val, Stop>;
     /// Read a candidate: `None` when the variable holds an unknown that
@@ -1175,6 +1175,32 @@ impl<S: Sink> Lower<'_, S> {
             return Err(Stop::Malformed);
         }
         Ok(root)
+    }
+
+    /// What a bounded effect of 16-bit x86 reads, each by the name it
+    /// prints under. DF is shown where it is not the usual zero.
+    fn x86_16_inputs(
+        &mut self,
+        reads: &[RegisterSlice],
+        downwards: bool,
+    ) -> Result<Vec<(Symbol, ValueId)>, Stop> {
+        let mut inputs = Vec::with_capacity(reads.len() + usize::from(downwards));
+        for slice in reads {
+            let name = slice.root.strip_prefix(crate::ir::X86_16_ROOT_PREFIX);
+            let name = match (name, slice.low_bit, slice.bits) {
+                (Some(name), _, 16) => name.to_owned(),
+                (Some(name), 0, 8) => name.replace('x', "l"),
+                (Some(name), 8, 8) => name.replace('x', "h"),
+                _ => return Err(Stop::Malformed),
+            };
+            let value = self.read_slice(slice)?;
+            inputs.push((self.sink.symbol(&name), value.id));
+        }
+        if downwards {
+            let value = self.sink.constant(1, 1)?;
+            inputs.push((self.sink.symbol("df"), value.id));
+        }
+        Ok(inputs)
     }
 
     fn read_slice(&mut self, slice: &RegisterSlice) -> Result<Val, Stop> {
@@ -2678,19 +2704,52 @@ impl<S: Sink> Lower<'_, S> {
                 Ok(())
             }
             Effect::Opaque { reason } | Effect::BoundedOpaque { reason, .. } => {
-                let memory = match effect {
-                    Effect::BoundedOpaque { memory, .. } => *memory,
-                    _ => true,
+                // The register of which only the low byte is written.
+                let low_byte = match effect {
+                    Effect::BoundedOpaque {
+                        registers,
+                        x86_16: Some(x86_16),
+                        ..
+                    } if x86_16.keeps_ah => registers.first(),
+                    _ => None,
+                };
+                let (memory, x86_16) = match effect {
+                    Effect::BoundedOpaque { memory, x86_16, .. } => {
+                        let x86_16 = match x86_16 {
+                            Some(x86_16) => Some(Box::new(X86_16Statement {
+                                kind: x86_16.kind,
+                                inputs: self.x86_16_inputs(&x86_16.reads, x86_16.downwards)?,
+                            })),
+                            None => None,
+                        };
+                        (*memory, x86_16)
+                    }
+                    _ => (true, None),
                 };
                 let reason = self.sink.symbol(reason);
                 self.sink
                     .emit(
-                        Op::OpaqueEffect { reason, memory },
+                        Op::OpaqueEffect {
+                            reason,
+                            memory,
+                            x86_16,
+                        },
                         0,
                         Class::Tuple,
                         Basis::Unknown,
                     )
-                    .map(|_| ())
+                    .map(|_| ())?;
+                if let Some(root) = low_byte {
+                    let var = self.sink.register(root)?;
+                    let unknown = self.sink.unknown(var)?;
+                    let slice = RegisterSlice {
+                        root: root.as_str().into(),
+                        low_bit: 0,
+                        bits: 8,
+                    };
+                    self.write_slice(&slice, unknown, false)?;
+                }
+                Ok(())
             }
             Effect::Aarch64ConditionalCompare {
                 code,
@@ -2836,6 +2895,7 @@ impl<S: Sink> Lower<'_, S> {
                 Op::OpaqueEffect {
                     reason,
                     memory: true,
+                    x86_16: None,
                 },
                 0,
                 Class::Tuple,
@@ -4122,6 +4182,10 @@ impl Sink for Recorder<'_> {
 
     fn register(&mut self, root: &str) -> Result<VarId, Stop> {
         self.vars.intern_register(root, self.budget)
+    }
+
+    fn unknown(&mut self, var: VarId) -> Result<Val, Stop> {
+        Ok(self.dummy(var))
     }
 
     fn read(&mut self, var: VarId) -> Result<Val, Stop> {
@@ -6182,6 +6246,22 @@ impl Sink for Builder<'_> {
         self.vars
             .lookup_register(root)
             .ok_or(Stop::Internal("renaming met a variable collection did not"))
+    }
+
+    fn unknown(&mut self, var: VarId) -> Result<Val, Stop> {
+        let info = &self.var_list()[usize::from(var)];
+        let (bits, class) = (info.bits, info.class);
+        let origin = self.origin;
+        let cause = self.current;
+        let id = self.new_value(
+            Op::Unknown { var, cause },
+            bits,
+            class,
+            origin,
+            Basis::Unknown,
+        )?;
+        self.stats.unknowns += 1;
+        Ok(self.val(id))
     }
 
     fn read(&mut self, var: VarId) -> Result<Val, Stop> {

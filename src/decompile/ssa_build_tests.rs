@@ -177,6 +177,7 @@ pub(crate) fn bounded_opaque(registers: &[&str], flags: bool, memory: bool) -> E
         flags,
         direction_flag: false,
         memory,
+        x86_16: None,
     }
 }
 

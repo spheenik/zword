@@ -169,6 +169,7 @@ fn clobbers(registers: &[u32]) -> Effect {
         flags: false,
         direction_flag: false,
         memory: false,
+        x86_16: None,
     }
 }
 
@@ -519,6 +520,7 @@ mod tests {
             flags: false,
             direction_flag: false,
             memory: false,
+            x86_16: None,
         };
         // `__gnu_mcount_nc` pops the pushed word into LR; IP is unknown.
         let (status, effects) = profiling_call(ProfilingEntry::PopsLink);

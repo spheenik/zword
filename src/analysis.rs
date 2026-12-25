@@ -7545,8 +7545,8 @@ fn analyze_seeded_with_text<const RENDER_TEXT: bool, const DEFER_TEXT: bool>(
                             successors.push(next);
                             "next"
                         }
-                        // A DOS or BIOS call. The lift keeps its effects
-                        // unsupported.
+                        // A DOS or BIOS call. What the handler does is not
+                        // lifted: at most a bounded effect (profile bit 89).
                         FlowControl::Interrupt
                             if isa == InstructionSet::X86_16
                                 && source.dos_interrupt_returns(current) =>

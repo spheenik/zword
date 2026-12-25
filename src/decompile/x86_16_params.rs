@@ -15,8 +15,10 @@ use super::summary::{
 /// What the header says of parameters found here.
 pub(super) const ASSUMPTION: &str = "stack words above the return address are parameters";
 
-/// What a function with a 16-bit software interrupt assumes.
-pub(super) const INTERRUPT_ASSUMPTION: &str = "software interrupts keep sp, bp and ss";
+/// What a function assumes that has a 16-bit software interrupt, or a callee
+/// with one.
+pub(super) const INTERRUPT_ASSUMPTION: &str =
+    "software interrupts keep sp and ss, and bp except int 10h";
 
 /// Declare the stack parameters of a 16-bit x86 function, or say why they are
 /// unknown. `graph_partial` says the recorded graph has gaps.
@@ -28,6 +30,7 @@ pub(super) fn infer(ir: &FunctionIr, graph_partial: bool, summary: &mut Function
     summary.x86_16 = true;
     summary.unproven_return = evidence.unproven.first().copied();
     summary.unshown_dx = evidence.unread_dx;
+    summary.interrupts = evidence.interrupts;
     summary.loaded_segment_access = evidence.loaded_access;
     match words(&evidence, graph_partial, summary) {
         Ok((base, count)) => {
@@ -285,8 +288,7 @@ mod tests {
             quotient.contains("(int16_t)stack_2 / (int16_t)"),
             "{quotient}"
         );
-        // A 16-bit address is not an operand the intrinsic prints; the
-        // words read still count as parameters.
+        // A memory operand prints as the word at its address.
         // ...; mov ax, [bp+4]; mul word [bp+6]; pop bp; ret
         let memory = text(
             &["55", "8bec", "8b4604", "f76606", "5d", "c3"],
@@ -294,7 +296,9 @@ mod tests {
         );
         assert_params(&memory, "uint16_t stack_2, uint16_t stack_4");
         assert!(
-            memory.contains("__x86_wide_multiply_bits16__ax(ax=stack_2)"),
+            memory.contains(
+                "(uint16_t)stack_2 * (uint16_t)(*(uint16_t*)((uint16_t)((uint16_t)(sp - 2) + 6)))"
+            ),
             "{memory}"
         );
         // ...; mov ax, [bp+4]; cwd; idiv word [bp+6]; pop bp; ret
@@ -326,7 +330,7 @@ mod tests {
             "{output}"
         );
         assert!(
-            output.contains("software interrupts keep sp, bp and ss"),
+            output.contains("software interrupts keep sp and ss, and bp except int 10h"),
             "{output}"
         );
         assert_params(&output, "uint16_t stack_2, uint16_t stack_4");

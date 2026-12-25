@@ -292,7 +292,8 @@ fn words_read_back() {
             reach: 0,
             reach_writes: false,
             listed: false,
-            register_arguments: Some(false),
+            register_arguments: Some(RegisterReads::default()),
+            interrupts: false,
         },
         CalleeSummary {
             stack: returns(2, 0, false),
@@ -302,7 +303,11 @@ fn words_read_back() {
             reach: 3,
             reach_writes: true,
             listed: false,
-            register_arguments: Some(true),
+            register_arguments: Some(RegisterReads {
+                read: 3,
+                interrupt: 1216,
+            }),
+            interrupts: true,
         },
         CalleeSummary {
             stack: CalleeStack::StackProbe {
@@ -315,7 +320,8 @@ fn words_read_back() {
             reach: 0,
             reach_writes: false,
             listed: false,
-            register_arguments: Some(false),
+            register_arguments: Some(RegisterReads::default()),
+            interrupts: false,
         },
         CalleeSummary {
             stack: unknown("recursive"),
@@ -325,7 +331,8 @@ fn words_read_back() {
             reach: 2,
             reach_writes: false,
             listed: true,
-            register_arguments: Some(false),
+            register_arguments: Some(RegisterReads::default()),
+            interrupts: false,
         },
         CalleeSummary {
             stack: CalleeStack::Contradicts("iret".to_owned()),
@@ -335,7 +342,8 @@ fn words_read_back() {
             reach: 0,
             reach_writes: false,
             listed: false,
-            register_arguments: Some(false),
+            register_arguments: Some(RegisterReads::default()),
+            interrupts: false,
         },
     ] {
         assert_eq!(CalleeSummary::parse(&summary.words()), Some(summary));
@@ -417,7 +425,7 @@ fn the_lift_rejects_the_returns_the_stack_walk_does() {
         None,
     )
     .unwrap();
-    let (evidence, ..) = x86_16_own_stack(&graph, &HashMap::new());
+    let evidence = x86_16_own_stack(&graph, &HashMap::new()).evidence;
     assert_eq!(evidence.computed.len(), 1);
     let profile =
         crate::decompile::profile::for_graph(crate::decompile::profile::current(), &graph);
@@ -571,6 +579,66 @@ fn a_stored_callee_without_register_evidence_is_not_taken_to_take_none() {
     let stored = r#"{"changes":0,"uses_frame":false,"reach":0,"reach_writes":false}"#;
     let callee: crate::ir::X86_16Callee = serde_json::from_str(stored).unwrap();
     assert!(callee.register_arguments);
+}
+
+#[test]
+fn a_stored_summary_in_an_earlier_form_is_not_read() {
+    for last in ["register-arguments", "no-register-arguments"] {
+        let words = ["ret=0", "pops=0", "proven", last].map(str::to_owned);
+        assert_eq!(CalleeSummary::parse(&words), None);
+    }
+}
+
+#[test]
+fn a_call_reads_what_its_callee_does_not_keep() {
+    let takes = |code: &[u8], callee: &[u8]| {
+        let image = image(&[(0x10, code), (0x100, callee)]);
+        summarize(&image, BASE + 0x10, SUMMARY_DEPTH)
+            .register_arguments
+            .unwrap()
+    };
+    let reads = |read, interrupt| RegisterReads { read, interrupt };
+    // mov [0x60],ax; ret and mov [0x60],si; ret
+    let reads_ax: &[u8] = &[0xa3, 0x60, 0, 0xc3];
+    let reads_si: &[u8] = &[0x89, 0x36, 0x60, 0, 0xc3];
+    // call 0x100; ret
+    assert_eq!(takes(&[0xe8, 0xed, 0, 0xc3], reads_ax), reads(3, 0));
+    // mov ax, 1; call 0x100; ret
+    assert_eq!(
+        takes(&[0xb8, 1, 0, 0xe8, 0xea, 0, 0xc3], reads_ax),
+        reads(0, 0)
+    );
+    // call 0x100; ret: si is kept by convention, so it is not passed up.
+    assert_eq!(takes(&[0xe8, 0xed, 0, 0xc3], reads_si), reads(0, 0));
+    // int 0x60; ret: what the handler reads is not known, and not passed up.
+    assert_eq!(
+        takes(&[0xe8, 0xed, 0, 0xc3], &[0xcd, 0x60, 0xc3]),
+        reads(0, 0)
+    );
+}
+
+#[test]
+fn a_known_dos_service_narrows_what_an_interrupt_takes() {
+    let takes = |code: &[u8]| {
+        let image = image(&[(0x10, code)]);
+        summarize(&image, BASE + 0x10, SUMMARY_DEPTH)
+            .register_arguments
+            .unwrap()
+            .interrupt
+    };
+    // int 21h; ret
+    assert_eq!(takes(&[0xcd, 0x21, 0xc3]), 0x7ff);
+    // mov ah,9; int 21h; ret: dx, and ds, which passes no argument.
+    assert_eq!(takes(&[0xb4, 9, 0xcd, 0x21, 0xc3]), 192);
+    // mov ax,0x2500; int 21h; ret: al is set, so dx alone is left.
+    assert_eq!(takes(&[0xb8, 0, 0x25, 0xcd, 0x21, 0xc3]), 192);
+    // mov ah,0x3e; int 21h; ret
+    assert_eq!(takes(&[0xb4, 0x3e, 0xcd, 0x21, 0xc3]), 12);
+    // mov ah,9; lahf; int 21h; ret: an instruction that is not modeled may
+    // have written ah.
+    assert_eq!(takes(&[0xb4, 9, 0x9f, 0xcd, 0x21, 0xc3]), 0x7fd);
+    // mov ah,0x99; int 21h; ret: an unlisted service.
+    assert_eq!(takes(&[0xb4, 0x99, 0xcd, 0x21, 0xc3]), 0x7fd);
 }
 
 #[test]

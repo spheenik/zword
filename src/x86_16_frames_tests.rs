@@ -1,7 +1,10 @@
 use super::*;
 use crate::analysis::FunctionGraph;
 use crate::analysis::{AnalysisProfile, Limits, analyze_function_with_profile};
-use crate::ir::{FunctionIr, X86_16WordsSource, x86_16_stack_evidence};
+use crate::ir::{
+    FunctionIr, X86_16Effect, X86_16EffectKind, X86_16WordsSource, X86StringOp,
+    x86_16_stack_evidence,
+};
 use crate::mz::tests::{open, program};
 
 /// `ret`, `retf` and `ret 2`.
@@ -1145,4 +1148,259 @@ fn a_word_read_before_a_nested_call_is_printed_as_read_then() {
         .unwrap_or_else(|| panic!("{text}"));
     assert!(read < inner && inner < outer, "{text}");
     assert!(!lines[outer].contains("0x50"), "{text}");
+}
+
+#[test]
+fn a_bounded_effect_says_its_kind_and_what_it_reads() {
+    // mov dx,0x3da; in al,dx; rep stosw; ret
+    let ir = lifted(&[0xba, 0xda, 0x03, 0xec, 0xf3, 0xab, 0xc3], RET);
+    let effects: Vec<_> = ir
+        .blocks
+        .iter()
+        .flat_map(|block| &block.instructions)
+        .flat_map(|instruction| &instruction.effects)
+        .filter_map(|effect| match effect {
+            Effect::BoundedOpaque { x86_16, .. } => x86_16.as_deref(),
+            _ => None,
+        })
+        .collect();
+    let reads = |effect: &X86_16Effect| {
+        effect
+            .reads
+            .iter()
+            .map(|slice| (slice.root.to_string(), slice.bits))
+            .collect::<Vec<_>>()
+    };
+    let [port, stored] = effects.as_slice() else {
+        panic!("{effects:?}");
+    };
+    assert_eq!(port.kind, X86_16EffectKind::Port);
+    assert_eq!(reads(port), [("x86_16_dx".to_owned(), 16)]);
+    assert!(!port.reads_direction_flag);
+    assert_eq!(
+        stored.kind,
+        X86_16EffectKind::String {
+            op: X86StringOp::Store,
+            source: None,
+            repeat: true,
+        }
+    );
+    assert_eq!(
+        reads(stored),
+        ["ax", "di", "es", "cx"].map(|name| (format!("x86_16_{name}"), 16))
+    );
+    assert!(stored.reads_direction_flag);
+
+    // Without one, as every other architecture has it, the field is not
+    // written, and a stored effect without it reads back as having none.
+    let other = Effect::BoundedOpaque {
+        reason: "other".into(),
+        registers: Vec::new(),
+        segment_bases: Vec::new(),
+        flags: false,
+        direction_flag: false,
+        memory: false,
+        x86_16: None,
+    };
+    let json = serde_json::to_string(&other).unwrap();
+    assert!(!json.contains("x86_16"), "{json}");
+    assert_eq!(serde_json::from_str::<Effect>(&json).unwrap(), other);
+}
+
+#[test]
+fn an_interrupt_given_a_stack_address_may_overwrite_the_return_address() {
+    for code in [
+        // push bp; mov bp,sp; lea dx,[bp+2]; mov ah,0x3f; int 0x21;
+        // pop bp; ret
+        &[
+            0x55, 0x8b, 0xec, 0x8d, 0x56, 0x02, 0xb4, 0x3f, 0xcd, 0x21, 0x5d, 0xc3,
+        ][..],
+        // The same with an address that is not told apart.
+        // lea dx,[bp+si+2]
+        &[
+            0x55, 0x8b, 0xec, 0x8d, 0x52, 0x02, 0xb4, 0x3f, 0xcd, 0x21, 0x5d, 0xc3,
+        ],
+        // Stored before: lea ax,[bp+si+2]; mov [0x50],ax; xor ax,ax;
+        // int 0x21
+        &[
+            0x55, 0x8b, 0xec, 0x8d, 0x42, 0x02, 0xa3, 0x50, 0x00, 0x33, 0xc0, 0xcd, 0x21, 0x5d,
+            0xc3,
+        ],
+    ] {
+        let ir = lifted(code, RET);
+        let ret = ir.blocks[0].instructions.last().unwrap().address;
+        assert_eq!(walk(&ir).unproven, [ret], "{code:02x?}");
+    }
+}
+
+#[test]
+fn a_memory_operand_is_read_before_a_later_store() {
+    // mul word [0x50]; mov word [0x50],0; mov [0x40],ax; ret
+    let code = [
+        0xf7, 0x26, 0x50, 0, 0xc7, 0x06, 0x50, 0, 0, 0, 0xa3, 0x40, 0, 0xc3,
+    ];
+    let text = printed(&code, RET);
+    let read = text
+        .find("*(uint16_t*)(0x50))")
+        .unwrap_or_else(|| panic!("{text}"));
+    let stored = text.find("= 0;").unwrap_or_else(|| panic!("{text}"));
+    assert!(read < stored, "{text}");
+}
+
+#[test]
+fn every_operand_of_a_multiply_divide_or_rotate_through_carry_is_printed() {
+    for (code, operand) in [
+        // mul word es:[bx+si+2]
+        (
+            &[0x26, 0xf7, 0x60, 0x02][..],
+            "(uint16_t)(*(uint16_t*)((uint32_t)(es_base + (uint16_t)(bx + si + 2))))",
+        ),
+        // div word [bx]
+        (&[0xf7, 0x37], "*(uint16_t*)(bx)"),
+        // mul ah
+        (&[0xf6, 0xe4], "src=(uint8_t)(ax >> 8)"),
+        // imul bh
+        (&[0xf6, 0xef], "src=(uint8_t)(bx >> 8)"),
+        // rcl ax,1
+        (&[0xd1, 0xd0], "flags=flags, count=1)"),
+        // rcl ax,3
+        (&[0xc1, 0xd0, 0x03], "flags=flags, count=3)"),
+        // rcr ah,cl
+        (&[0xd2, 0xdc], "count=(uint8_t)cx)"),
+        // rcr word [0x50],2
+        (
+            &[0xc1, 0x1e, 0x50, 0x00, 0x02],
+            "dst=*(uint16_t*)(0x50), count=2)",
+        ),
+    ] {
+        // ...; mov [0x40],ax; ret
+        let code = [code, &[0xa3, 0x40, 0x00, 0xc3]].concat();
+        let text = printed(&code, RET);
+        assert!(text.contains(operand), "{operand}\n{text}");
+    }
+}
+
+#[test]
+fn a_loop_that_counts_in_ecx_is_no_conditional_jump() {
+    for opcode in [0xe1, 0xe0] {
+        // loope/loopne with ecx, to itself; ret
+        let ir = lifted(&[0x67, opcode, 0xfd, 0xc3], RET);
+        let branch = &ir.blocks[0].instructions[0];
+        assert_eq!(branch.status, crate::ir::LiftStatus::Opaque, "{branch:?}");
+    }
+}
+
+#[test]
+fn int_10h_may_change_bp() {
+    // push bp; mov bp,sp; int 10h; mov sp,bp; pop bp; ret
+    let code = [0x55, 0x8b, 0xec, 0xcd, 0x10, 0x8b, 0xe5, 0x5d, 0xc3];
+    let ir = lifted(&code, RET);
+    let ret = ir.blocks[0].instructions.last().expect("a return");
+    assert_eq!(ret.status, crate::ir::LiftStatus::Opaque, "{ret:?}");
+}
+
+#[test]
+fn the_header_of_a_caller_names_what_is_assumed_of_the_interrupts_of_its_callees() {
+    // call 0x100; ret
+    let code = [0xe8, 0xed, 0x00, 0xc3];
+    for callee in [
+        // int 21h; ret
+        &[0xcd, 0x21, 0xc3][..],
+        // call 0x104; ret; int 21h; ret
+        &[0xe8, 0x01, 0x00, 0xc3, 0xcd, 0x21, 0xc3],
+    ] {
+        let text = printed(&code, callee);
+        assert!(text.contains("software interrupts keep sp"), "{text}");
+    }
+    let text = printed(&code, RET);
+    assert!(!text.contains("software interrupts"), "{text}");
+}
+
+#[test]
+fn a_port_read_reads_dx() {
+    // mov dx,0x3da; in al,dx; ret
+    let evidence = walk(&lifted(&[0xba, 0xda, 0x03, 0xec, 0xc3], RET));
+    assert_eq!(evidence.unread_dx, None, "{evidence:?}");
+    // mov dx,1; int 21h; ret
+    let evidence = walk(&lifted(&[0xba, 0x01, 0x00, 0xcd, 0x21, 0xc3], RET));
+    assert_eq!(evidence.unread_dx, None, "{evidence:?}");
+}
+
+#[test]
+fn lodsb_and_a_byte_port_read_keep_ah() {
+    for code in [
+        // mov ax,0x1234; lodsb; mov [0x40],ax; ret
+        &[0xb8, 0x34, 0x12, 0xac, 0xa3, 0x40, 0x00, 0xc3][..],
+        // mov ax,0x1234; in al,0x60; mov [0x40],ax; ret
+        &[0xb8, 0x34, 0x12, 0xe4, 0x60, 0xa3, 0x40, 0x00, 0xc3],
+    ] {
+        let text = printed(code, RET);
+        assert!(text.contains("__insert8_into16_at0(0x1234, "), "{text}");
+    }
+    // The word forms replace all of ax.
+    for code in [
+        &[0xb8, 0x34, 0x12, 0xad, 0xa3, 0x40, 0x00, 0xc3][..],
+        &[0xb8, 0x34, 0x12, 0xe5, 0x60, 0xa3, 0x40, 0x00, 0xc3],
+    ] {
+        let text = printed(code, RET);
+        assert!(!text.contains("0x1234, "), "{text}");
+    }
+}
+
+#[test]
+fn a_bounded_statement_shows_what_it_reads() {
+    for (code, shown) in [
+        // mov ah,0x3d; mov al,0; mov dx,0x40; int 21h; ret
+        (
+            &[0xb4, 0x3d, 0xb0, 0, 0xba, 0x40, 0, 0xcd, 0x21, 0xc3][..],
+            "memory, ah=0x3d, al=0, ds=ds, dx=0x40)",
+        ),
+        // A service that is not known: what the function set.
+        // mov ah,0x99; mov dx,0x40; int 21h; ret
+        (
+            &[0xb4, 0x99, 0xba, 0x40, 0, 0xcd, 0x21, 0xc3],
+            "memory, ah=0x99, dx=0x40)",
+        ),
+        // Nothing left over from before an interrupt.
+        // mov dx,1; int 2fh; mov ah,1; int 2fh; ret
+        (
+            &[0xba, 1, 0, 0xcd, 0x2f, 0xb4, 1, 0xcd, 0x2f, 0xc3],
+            "memory, ah=1)",
+        ),
+        // Set on one path only. cmp bx,0; je +3; mov dx,1; int 2fh; ret
+        (
+            &[0x83, 0xfb, 0, 0x74, 3, 0xba, 1, 0, 0xcd, 0x2f, 0xc3],
+            "int 2fh\", memory)",
+        ),
+        // mov dx,0x3c8; mov al,2; out dx,al; ret
+        (
+            &[0xba, 0xc8, 3, 0xb0, 2, 0xee, 0xc3],
+            "memory, dx=0x3c8, al=2)",
+        ),
+        // std; mov cx,4; rep stosw; ret
+        (
+            &[0xfd, 0xb9, 4, 0, 0xf3, 0xab, 0xc3],
+            "memory, ax=ax, di=di, es=es, cx=4, df=1)",
+        ),
+    ] {
+        let text = printed(code, RET);
+        let shown = shown.replace("int 2fh\", ", "not analysed\", ");
+        assert!(text.contains(&shown), "{shown}\n{text}");
+    }
+}
+
+#[test]
+fn what_a_bounded_statement_reads_has_a_name() {
+    for code in [
+        // mov cx,4; lodsb; loop -3; ret: the load reads what it left the
+        // time before.
+        &[0xb9, 4, 0, 0xac, 0xe2, 0xfd, 0xc3][..],
+        // mov ax,100; cwd; div word [0x40]; stosb; ret
+        &[0xb8, 100, 0, 0x99, 0xf7, 0x36, 0x40, 0, 0xaa, 0xc3],
+        // call 0x100; stosb; ret
+        &[0xe8, 0xed, 0, 0xaa, 0xc3],
+    ] {
+        let text = printed(code, RET);
+        assert!(!text.contains("__invalid"), "{text}");
+    }
 }

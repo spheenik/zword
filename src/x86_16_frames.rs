@@ -8,12 +8,14 @@ use iced_x86::{
     Code, FlowControl, Instruction, InstructionInfoFactory, Mnemonic, OpAccess, OpKind, Register,
 };
 
+use super::x86_16_interrupts;
 use super::x86_16_ir::{self, OwnReturns};
 use super::x86_16_stack::{self, StackEvidence};
 use super::{
     BinaryOp, CallConvention, ControlTarget, Effect, I386Basis, InstructionIr, IrBlock, LiftStatus,
-    Location, RegisterSlice, Value, X86_16_STACK_POINTER, X86_16Call, X86_16Callee, X86_16Opaque,
-    X86_16Site, X86_16Words, X86_16WordsSource, x86_16_arguments_at, x86_16_segment_loaded,
+    Location, RegisterSlice, Value, X86_16_STACK_POINTER, X86_16Call, X86_16Callee,
+    X86_16EffectKind, X86_16Opaque, X86_16Segment, X86_16Site, X86_16Words, X86_16WordsSource,
+    x86_16_arguments_at,
 };
 use crate::analysis::{Block, FunctionGraph, InstructionRecord};
 use crate::x86_16_calls::{CalleeStack, CalleeSummary, decode, next_address};
@@ -54,9 +56,14 @@ impl Judged {
             .flat_map(|block| &mut block.instructions)
         {
             if self.evidence.same_ds.contains(&instruction.address) {
-                let changed = x86_16_segment_loaded("ds");
+                let changed = X86_16EffectKind::SegmentLoaded {
+                    segment: X86_16Segment::Ds,
+                };
                 instruction.effects.retain(|effect| {
-                    !matches!(effect, Effect::BoundedOpaque { reason, .. } if reason == changed)
+                    !matches!(
+                        effect,
+                        Effect::BoundedOpaque { x86_16: Some(x86_16), .. } if x86_16.kind == changed
+                    )
                 });
             }
             for &(at, segment) in &self.evidence.defaults {
@@ -132,6 +139,9 @@ pub(super) fn judge(graph: &FunctionGraph, facts: &HashMap<u64, CalleeSummary>) 
                 }
             }
         }
+    }
+    for blocks in [&mut blocks, &mut modelled] {
+        x86_16_interrupts::mark_inputs(blocks, graph.entry);
     }
     let walk = |blocks: &[IrBlock]| {
         x86_16_stack::evidence(blocks, graph.entry, &|at| returns.is_far(at), &opaque_calls)
@@ -215,15 +225,24 @@ fn keep_pushed_words(lifted: &mut InstructionIr, evidence: &mut StackEvidence) {
     }
 }
 
+/// What the code of a callee says of itself.
+pub(crate) struct OwnStack {
+    pub evidence: StackEvidence,
+    /// What its returns agree on, or why they do not.
+    pub returns: Result<(u8, u16), &'static str>,
+    /// Every call in it is modeled from the callee's code.
+    pub calls_proven: bool,
+    /// The documented inputs of the software interrupts whose DOS service is
+    /// known, by address.
+    pub service_inputs: BTreeMap<u64, Vec<RegisterSlice>>,
+}
+
 /// What the 16-bit x86 function `graph` says of its own stack, as its lift
 /// judges it before it rewrites a return the walk rejects: the walk's
 /// evidence, the return-address bytes and popped bytes its returns agree on,
 /// or why they do not, and whether every call it makes is modelled from the
 /// callee's proven code.
-pub(crate) fn own_stack(
-    graph: &FunctionGraph,
-    facts: &HashMap<u64, CalleeSummary>,
-) -> (StackEvidence, Result<(u8, u16), &'static str>, bool) {
+pub(crate) fn own_stack(graph: &FunctionGraph, facts: &HashMap<u64, CalleeSummary>) -> OwnStack {
     let judged = judge(graph, facts);
     let agreed = judged.returns.agreed();
     let calls_proven = graph
@@ -254,7 +273,27 @@ pub(crate) fn own_stack(
                     })
                 )
         });
-    (judged.evidence, agreed, calls_proven)
+    let service_inputs = graph
+        .blocks
+        .iter()
+        .zip(&judged.blocks)
+        .flat_map(|(block, lifted)| block.instructions.iter().zip(&lifted.instructions))
+        .filter_map(|(record, lifted)| {
+            lifted.effects.iter().find_map(|effect| match effect {
+                Effect::BoundedOpaque {
+                    x86_16: Some(x86_16),
+                    ..
+                } if x86_16.documented => Some((record.address, x86_16.reads.clone())),
+                _ => None,
+            })
+        })
+        .collect();
+    OwnStack {
+        evidence: judged.evidence,
+        returns: agreed,
+        calls_proven,
+        service_inputs,
+    }
 }
 
 /// What `facts` know of the callee of the call `record` to `target`.
