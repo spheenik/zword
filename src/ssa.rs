@@ -439,11 +439,14 @@ fn populate(ir: &FunctionIr, result: &mut FunctionSsa) -> Result<(), SsaIssue> {
     // predecessor only copies definition IDs.
     let variables: Vec<_> = variables.into_iter().collect();
     let slot = |variable: &Variable| variables.binary_search(variable);
-    let x86_return_slot = slot(&register("rax")).ok().or_else(|| {
-        (ir.schema_version >= crate::ir::I386_IR_SCHEMA_VERSION)
-            .then(|| slot(&register("eax")).ok())
-            .flatten()
-    });
+    let x86_return_slot = slot(&register("rax"))
+        .ok()
+        .or_else(|| {
+            (ir.schema_version >= crate::ir::I386_IR_SCHEMA_VERSION)
+                .then(|| slot(&register("eax")).ok())
+                .flatten()
+        })
+        .or_else(|| slot(&register("x86_16_ax")).ok());
     let x0_slot = slot(&register("x0")).ok().or_else(|| {
         (ir.schema_version >= crate::ir::ARM32_IR_SCHEMA_VERSION)
             .then(|| slot(&register("arm_r0")).ok())
@@ -1853,6 +1856,7 @@ mod tests {
             partial_count: 0,
             opaque_count: 0,
             lift_coverage: Vec::new(),
+            x86_16_call: None,
         }
     }
 

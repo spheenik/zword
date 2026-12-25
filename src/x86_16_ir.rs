@@ -13,13 +13,18 @@ use iced_x86::{
 
 use super::{
     BinaryOp, ControlTarget, Effect, EffectiveAddress, EffectiveAddressParts, FlagRule,
-    InstructionIr, LiftStatus, Location, RegisterSlice, SelectCondition, Value, X86BitCountOp,
-    binary, binary_constant, decode_hex_into, location_bits, opaque, operand_immediate, read,
-    unsupported, x86_core,
+    InstructionIr, LiftStatus, Location, RegisterSlice, SelectCondition, Value, X86_16Call,
+    X86BitCountOp, binary, binary_constant, decode_hex_into, location_bits, opaque,
+    operand_immediate, read, unsupported, x86_core,
 };
 use crate::analysis::InstructionRecord;
 
-pub(super) fn lift_record(record: &InstructionRecord, _schema_version: u32) -> InstructionIr {
+pub(super) fn lift_record(
+    record: &InstructionRecord,
+    _schema_version: u32,
+    frames: bool,
+    returns: &mut OwnReturns,
+) -> InstructionIr {
     let mut bytes = [0; 15];
     let Some(length) = decode_hex_into(&record.bytes, &mut bytes) else {
         return opaque(record, "invalid source byte encoding");
@@ -38,7 +43,17 @@ pub(super) fn lift_record(record: &InstructionRecord, _schema_version: u32) -> I
             "source bytes do not decode to the recorded 16-bit instruction",
         );
     }
-    let (status, effects) = lift(record, &instruction);
+    if instruction.flow_control() == FlowControl::Return {
+        returns.add(
+            record.address,
+            match instruction.code() {
+                Code::Retnw | Code::Retnw_imm16 => Some(2),
+                Code::Retfw | Code::Retfw_imm16 => Some(4),
+                _ => None,
+            },
+        );
+    }
+    let (status, effects) = lift(record, &instruction, Roots { frames });
     InstructionIr {
         address: record.address,
         size: record.size,
@@ -49,14 +64,92 @@ pub(super) fn lift_record(record: &InstructionRecord, _schema_version: u32) -> I
     }
 }
 
-fn lift(record: &InstructionRecord, instruction: &Instruction) -> (LiftStatus, Vec<Effect>) {
+/// What the returns of one function say of its return address.
+#[derive(Default)]
+pub(super) struct OwnReturns {
+    /// Each return with its return-address bytes, `None` for an `iret`.
+    returns: Vec<(u64, Option<u8>)>,
+}
+
+impl OwnReturns {
+    fn add(&mut self, address: u64, bytes: Option<u8>) {
+        self.returns.push((address, bytes));
+    }
+
+    /// Whether the return at `address` is `retf`.
+    pub(super) fn is_far(&self, address: u64) -> bool {
+        self.returns.contains(&(address, Some(4)))
+    }
+
+    /// The instructions at `addresses` are not returns after all.
+    pub(super) fn forget(&mut self, addresses: &[u64]) {
+        self.returns
+            .retain(|(address, _)| !addresses.contains(address));
+    }
+
+    /// `None` without a return, once two disagree, or with an `iret`.
+    pub(super) fn call(&self) -> Option<X86_16Call> {
+        let return_address_bytes = self.returns.first()?.1?;
+        self.returns
+            .iter()
+            .all(|&(_, bytes)| bytes == Some(return_address_bytes))
+            .then_some(X86_16Call {
+                return_address_bytes,
+            })
+    }
+}
+
+/// Which register roots the lift names, and with them whether it models the
+/// stack frame (profile bit 89).
+#[derive(Clone, Copy)]
+struct Roots {
+    frames: bool,
+}
+
+impl Roots {
+    /// The root of the 16-bit register `name`.
+    fn name(self, name: &'static str) -> &'static str {
+        if !self.frames {
+            return name;
+        }
+        match name {
+            "ax" => "x86_16_ax",
+            "cx" => "x86_16_cx",
+            "dx" => "x86_16_dx",
+            "bx" => "x86_16_bx",
+            "sp" => crate::ir::X86_16_STACK_POINTER,
+            "bp" => "x86_16_bp",
+            "si" => "x86_16_si",
+            "di" => "x86_16_di",
+            "ds" => "x86_16_ds",
+            "es" => "x86_16_es",
+            "ss" => "x86_16_ss",
+            "cs" => "x86_16_cs",
+            other => other,
+        }
+    }
+
+    fn full(self, name: &'static str) -> RegisterSlice {
+        RegisterSlice {
+            root: self.name(name).into(),
+            low_bit: 0,
+            bits: 16,
+        }
+    }
+}
+
+fn lift(
+    record: &InstructionRecord,
+    instruction: &Instruction,
+    roots: Roots,
+) -> (LiftStatus, Vec<Effect>) {
     if instruction.has_lock_prefix()
         || instruction.has_rep_prefix()
         || instruction.has_repne_prefix()
     {
         return unsupported("atomic or repeat prefix semantics are not modeled");
     }
-    let operands = Operands { instruction };
+    let operands = Operands { instruction, roots };
     match instruction.flow_control() {
         // A far call or far jump whose inline 4-byte pointer a relocation
         // record patches: the transfer names the target — an internal
@@ -169,9 +262,17 @@ fn lift(record: &InstructionRecord, instruction: &Instruction) -> (LiftStatus, V
             let stack_pop_bytes = match instruction.code() {
                 Code::Retnw => 0,
                 Code::Retnw_imm16 => instruction.immediate16(),
-                // A far return also pops CS, and IRET pops CS and FLAGS: the
-                // return effect has no form for those, so they stay
-                // unsupported rather than lifted as a near return.
+                // A far return also pops CS: two bytes beyond the return
+                // address.
+                Code::Retfw if roots.frames => 2,
+                Code::Retfw_imm16 if roots.frames => {
+                    match instruction.immediate16().checked_add(2) {
+                        Some(bytes) => bytes,
+                        None => return unsupported("return form is not modeled for 16-bit x86"),
+                    }
+                }
+                // IRET pops CS and FLAGS, which the return effect has no
+                // form for.
                 _ => return unsupported("return form is not modeled for 16-bit x86"),
             };
             return (LiftStatus::Exact, vec![Effect::Return { stack_pop_bytes }]);
@@ -187,7 +288,7 @@ fn lift(record: &InstructionRecord, instruction: &Instruction) -> (LiftStatus, V
         Mnemonic::Lea => lift_lea(operands),
         Mnemonic::Push => lift_push(operands),
         Mnemonic::Pop => lift_pop(operands),
-        Mnemonic::Leave if instruction.code() == Code::Leavew => Some(lift_leave()),
+        Mnemonic::Leave if instruction.code() == Code::Leavew => Some(lift_leave(roots)),
         Mnemonic::Add => lift_binary(operands, BinaryOp::Add, FlagRule::X86Add, true),
         Mnemonic::Sub => lift_binary(operands, BinaryOp::Subtract, FlagRule::X86Subtract, true),
         Mnemonic::Cmp => lift_binary(operands, BinaryOp::Subtract, FlagRule::X86Subtract, false),
@@ -198,9 +299,42 @@ fn lift(record: &InstructionRecord, instruction: &Instruction) -> (LiftStatus, V
         _ => lift_integer(operands),
     };
     match effects {
-        Some(effects) => (LiftStatus::Exact, effects),
+        Some(mut effects) => {
+            if roots.frames {
+                load_segment_bases(&mut effects, roots);
+            }
+            (LiftStatus::Exact, effects)
+        }
         None => unsupported("instruction or operand form is not modeled for 16-bit x86"),
     }
+}
+
+/// A write to a segment register changes its segment's base to one the IR
+/// does not determine. No base follows from the selector: two segment:offset
+/// pairs may name one byte, and a protected-mode selector is no segment
+/// number. `ds` and `ss` are also the segments of accesses whose address
+/// names none, so after a write to one of them memory is unknown too.
+fn load_segment_bases(effects: &mut Vec<Effect>, roots: Roots) {
+    let loaded: Vec<&str> = ["es", "ds", "ss"]
+        .into_iter()
+        .filter(|segment| {
+            effects.iter().any(|effect| {
+                matches!(
+                    effect,
+                    Effect::Write { destination: Location::Register { slice }, .. }
+                        if slice.root == roots.name(segment)
+                )
+            })
+        })
+        .collect();
+    effects.extend(loaded.into_iter().map(|segment| Effect::BoundedOpaque {
+        reason: crate::ir::x86_16_segment_loaded(segment).to_owned(),
+        registers: Vec::new(),
+        segment_bases: vec![segment.to_owned()],
+        flags: false,
+        direction_flag: false,
+        memory: segment != "es",
+    }));
 }
 
 fn lift_integer(operands: Operands<'_>) -> Option<Vec<Effect>> {
@@ -216,8 +350,8 @@ fn lift_integer(operands: Operands<'_>) -> Option<Vec<Effect>> {
         Imul => lift_imul(operands),
         Xchg => lift_xchg(operands),
         Bsf | Bsr => lift_bit_scan(operands),
-        Cbw => lift_sign_extension(Register::AL, Register::AX),
-        Cwd => lift_sign_extension(Register::AX, Register::DX),
+        Cbw => lift_sign_extension(operands.roots, Register::AL, Register::AX),
+        Cwd => lift_sign_extension(operands.roots, Register::AX, Register::DX),
         Seto | Setno | Setb | Setae | Sete | Setne | Setbe | Seta | Sets | Setns | Setp | Setnp
         | Setl | Setge | Setle | Setg => lift_conditional(operands, true),
         Cmovo | Cmovno | Cmovb | Cmovae | Cmove | Cmovne | Cmovbe | Cmova | Cmovs | Cmovns
@@ -337,10 +471,10 @@ fn lift_bit_scan(operands: Operands<'_>) -> Option<Vec<Effect>> {
     }])
 }
 
-fn lift_sign_extension(low: Register, high: Register) -> Option<Vec<Effect>> {
+fn lift_sign_extension(roots: Roots, low: Register, high: Register) -> Option<Vec<Effect>> {
     Some(x86_core::sign_extend_register(
-        register_slice(low)?,
-        register_slice(high)?,
+        register_slice(roots, low)?,
+        register_slice(roots, high)?,
     ))
 }
 
@@ -393,7 +527,7 @@ fn lift_extend(operands: Operands<'_>) -> Option<Vec<Effect>> {
 fn lift_lea(operands: Operands<'_>) -> Option<Vec<Effect>> {
     let instruction = operands.instruction;
     let destination = operands.location(0)?;
-    let address = effective_address(instruction, None)?;
+    let address = effective_address(operands.roots, instruction, None)?;
     let bits = location_bits(&destination);
     Some(vec![write(destination, Value::Address { address, bits })])
 }
@@ -459,8 +593,11 @@ fn lift_push(operands: Operands<'_>) -> Option<Vec<Effect>> {
     let bits = (bytes * 8) as u16;
     let value = operands.value(0, bits)?;
     Some(vec![
-        write(stack_memory("sp", bits, -i64::from(bytes)), value),
-        adjust_stack_pointer(BinaryOp::Subtract, bytes as u64),
+        write(
+            stack_memory(operands.roots, "sp", bits, -i64::from(bytes)),
+            value,
+        ),
+        adjust_stack_pointer(operands.roots, BinaryOp::Subtract, bytes as u64),
     ])
 }
 
@@ -476,8 +613,9 @@ fn lift_pop(operands: Operands<'_>) -> Option<Vec<Effect>> {
         return None;
     }
     let mut effects = Vec::with_capacity(2);
+    let stack_pointer = operands.roots.name("sp");
     match &mut destination {
-        Location::Register { slice } if slice.root == "sp" => {
+        Location::Register { slice } if slice.root == stack_pointer => {
             if slice.bits != 16 {
                 return None;
             }
@@ -485,26 +623,41 @@ fn lift_pop(operands: Operands<'_>) -> Option<Vec<Effect>> {
         }
         Location::Memory { address, .. } => {
             // POP addresses its destination using the incremented SP.
-            if address.base.as_ref().is_some_and(|base| base.root == "sp") {
+            if address
+                .base
+                .as_ref()
+                .is_some_and(|base| base.root == stack_pointer)
+            {
                 address.displacement += i64::from(bytes);
             }
-            effects.push(adjust_stack_pointer(BinaryOp::Add, bytes as u64));
+            effects.push(adjust_stack_pointer(
+                operands.roots,
+                BinaryOp::Add,
+                bytes as u64,
+            ));
         }
         Location::Register { .. } => {
-            effects.push(adjust_stack_pointer(BinaryOp::Add, bytes as u64));
+            effects.push(adjust_stack_pointer(
+                operands.roots,
+                BinaryOp::Add,
+                bytes as u64,
+            ));
         }
     }
-    effects.push(write(destination, read(stack_memory("sp", bits, 0))));
+    effects.push(write(
+        destination,
+        read(stack_memory(operands.roots, "sp", bits, 0)),
+    ));
     Some(effects)
 }
 
-fn lift_leave() -> Vec<Effect> {
-    x86_core::leave(full_register("bp"), full_register("sp"))
+fn lift_leave(roots: Roots) -> Vec<Effect> {
+    x86_core::leave(roots.full("bp"), roots.full("sp"))
 }
 
-fn adjust_stack_pointer(op: BinaryOp, bytes: u64) -> Effect {
+fn adjust_stack_pointer(roots: Roots, op: BinaryOp, bytes: u64) -> Effect {
     let stack_pointer = Location::Register {
-        slice: full_register("sp"),
+        slice: roots.full("sp"),
     };
     write(
         stack_pointer.clone(),
@@ -512,11 +665,11 @@ fn adjust_stack_pointer(op: BinaryOp, bytes: u64) -> Effect {
     )
 }
 
-fn stack_memory(base: &str, bits: u16, displacement: i64) -> Location {
+fn stack_memory(roots: Roots, base: &'static str, bits: u16, displacement: i64) -> Location {
     Location::Memory {
         address: EffectiveAddress::from(EffectiveAddressParts {
             segment: None,
-            base: Some(full_register(base)),
+            base: Some(roots.full(base)),
             index: None,
             index_signed: false,
             scale: 1,
@@ -551,6 +704,7 @@ fn direct_target(record: &InstructionRecord, instruction: &Instruction) -> Contr
 #[derive(Clone, Copy)]
 struct Operands<'a> {
     instruction: &'a Instruction,
+    roots: Roots,
 }
 
 impl Operands<'_> {
@@ -565,7 +719,7 @@ impl Operands<'_> {
         let instruction = self.instruction;
         match instruction.op_kind(operand) {
             OpKind::Register => Some(Location::Register {
-                slice: register_slice(instruction.op_register(operand))?,
+                slice: register_slice(self.roots, instruction.op_register(operand))?,
             }),
             OpKind::Memory => {
                 // A segment override names the segment the access goes
@@ -592,7 +746,7 @@ impl Operands<'_> {
                     return None;
                 }
                 Some(Location::Memory {
-                    address: effective_address(instruction, segment)?,
+                    address: effective_address(self.roots, instruction, segment)?,
                     bits: bits as u16,
                 })
             }
@@ -601,14 +755,18 @@ impl Operands<'_> {
     }
 }
 
-fn effective_address(instruction: &Instruction, segment: Option<&str>) -> Option<EffectiveAddress> {
+fn effective_address(
+    roots: Roots,
+    instruction: &Instruction,
+    segment: Option<&str>,
+) -> Option<EffectiveAddress> {
     let base = match instruction.memory_base() {
         Register::None => None,
-        register => Some(register_slice(register)?),
+        register => Some(register_slice(roots, register)?),
     };
     let index = match instruction.memory_index() {
         Register::None => None,
-        register => Some(register_slice(register)?),
+        register => Some(register_slice(roots, register)?),
     };
     let raw_displacement = instruction.memory_displacement32();
     let (address_bits, displacement, absolute) = match base.as_ref().or(index.as_ref()) {
@@ -653,7 +811,7 @@ fn patched_far_pointer(pointer: u64) -> Location {
     }
 }
 
-fn register_slice(register: Register) -> Option<RegisterSlice> {
+fn register_slice(roots: Roots, register: Register) -> Option<RegisterSlice> {
     let (root, low_bit) = match register {
         Register::AX => ("ax", 0),
         Register::CX => ("cx", 0),
@@ -692,18 +850,10 @@ fn register_slice(register: Register) -> Option<RegisterSlice> {
         return None;
     }
     Some(RegisterSlice {
-        root: root.into(),
+        root: roots.name(root).into(),
         low_bit,
         bits,
     })
-}
-
-fn full_register(root: &str) -> RegisterSlice {
-    RegisterSlice {
-        root: root.into(),
-        low_bit: 0,
-        bits: 16,
-    }
 }
 
 #[cfg(test)]
@@ -712,6 +862,10 @@ mod tests {
     use crate::pe_import_calls::PeImportTransfer;
 
     fn lift_hex(bytes: &str) -> InstructionIr {
+        lift_under(bytes, false)
+    }
+
+    fn lift_under(bytes: &str, frames: bool) -> InstructionIr {
         lift_record(
             &InstructionRecord {
                 address: 0x10010,
@@ -727,7 +881,44 @@ mod tests {
                 xbe_kernel_import: None,
             },
             0,
+            frames,
+            &mut OwnReturns::default(),
         )
+    }
+
+    #[test]
+    fn frames_name_sixteen_bit_roots_and_the_older_profile_does_not() {
+        // mov ah, 1; push ds
+        for (bytes, older, newer) in [("b401", "ax", "x86_16_ax"), ("1e", "sp", "x86_16_sp")] {
+            let roots = |frames: bool| format!("{:?}", lift_under(bytes, frames).effects);
+            assert!(roots(false).contains(&format!("\"{older}\"")));
+            assert!(!roots(false).contains("x86_16_"));
+            assert!(roots(true).contains(&format!("\"{newer}\"")));
+            assert!(!roots(true).contains(&format!("\"{older}\"")));
+        }
+    }
+
+    #[test]
+    fn far_returns_pop_the_segment_with_their_bytes() {
+        // ret; ret 4; retf; retf 4
+        for (bytes, older, newer) in [
+            ("c3", Some(0), Some(0)),
+            ("c20400", Some(4), Some(4)),
+            ("cb", None, Some(2)),
+            ("ca0400", None, Some(6)),
+            // iret, and a count the segment word does not fit beyond
+            ("cf", None, None),
+            ("cafeff", None, None),
+        ] {
+            for (frames, expected) in [(false, older), (true, newer)] {
+                let effects = lift_under(bytes, frames).effects;
+                let popped = match effects.as_slice() {
+                    [Effect::Return { stack_pop_bytes }] => Some(*stack_pop_bytes),
+                    _ => None,
+                };
+                assert_eq!(popped, expected, "{bytes} {frames}");
+            }
+        }
     }
 
     #[test]
@@ -789,6 +980,8 @@ mod tests {
                     xbe_kernel_import: None,
                 },
                 0,
+                false,
+                &mut OwnReturns::default(),
             )
         };
         let inside = branch(0x10010, "ebf2");
@@ -858,6 +1051,22 @@ mod tests {
         }
     }
 
+    #[test]
+    fn the_returns_fix_the_convention_only_where_they_agree() {
+        let call = |widths: &[Option<u8>]| {
+            let mut returns = OwnReturns::default();
+            for &width in widths {
+                returns.add(0, width);
+            }
+            returns.call().map(|call| call.return_address_bytes)
+        };
+        assert_eq!(call(&[Some(2), Some(2)]), Some(2));
+        assert_eq!(call(&[Some(4)]), Some(4));
+        assert_eq!(call(&[]), None);
+        assert_eq!(call(&[Some(2), Some(4), Some(2)]), None);
+        assert_eq!(call(&[None, Some(4)]), None);
+    }
+
     fn lift_at(address: u64, bytes: &str, transfer: Option<PeImportTransfer>) -> InstructionIr {
         lift_record(
             &InstructionRecord {
@@ -874,6 +1083,8 @@ mod tests {
                 xbe_kernel_import: None,
             },
             0,
+            false,
+            &mut OwnReturns::default(),
         )
     }
 

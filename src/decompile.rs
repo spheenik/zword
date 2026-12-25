@@ -191,6 +191,7 @@ pub mod unwind_parts;
 mod use_types_tests;
 #[cfg(test)]
 mod wide_operand_text_tests;
+mod x86_16_params;
 mod x87;
 mod xmm_results;
 #[cfg(test)]
@@ -1676,6 +1677,7 @@ fn render_return(
     for definition in register.into_iter().chain(vector) {
         if let Variable::Register { root } = &definition.variable {
             let id = definition.id;
+            let root = crate::ir::printed_root(root);
             let _ = write!(text, " /* {root} = d{id} at return */");
         }
     }
@@ -2803,6 +2805,7 @@ mod tests {
             partial_count: 1,
             opaque_count: 0,
             lift_coverage: Vec::new(),
+            x86_16_call: None,
         };
         let ssa = build_ssa(&ir);
         let link = ssa.blocks[0].instructions[0].effects[0].writes[0];

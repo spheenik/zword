@@ -526,6 +526,15 @@ pub(crate) fn issue_reason(kind: IssueKind) -> &'static str {
         IssueKind::SecondResultInX1 => {
             "a value is left in x1 at the return; it may be the second half of the result"
         }
+        IssueKind::SecondResultInDx => {
+            "a value is left in dx at the return and is not shown; it may be the high half of the result"
+        }
+        IssueKind::UnprovenReturn => {
+            "a return is not proven to be one: sp is past a call or an instruction that is not lifted, or the return address may be written"
+        }
+        IssueKind::LoadedSegment => {
+            "an access follows a load of its segment register; the same name before it may be another place"
+        }
         IssueKind::SecondResultInRdx => {
             "a value is left in rdx at the return; it may be the second half of the result"
         }

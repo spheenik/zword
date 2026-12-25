@@ -69,9 +69,10 @@ like instructions, and `--assume-entry` refuses an address inside it.
 - Overlays and other data after the program image are not mapped. A warning
   gives their size.
 - `.COM` files, and LE programs such as those of DOS/4GW, are not supported.
-- `retf`, string instructions and the other forms listed for
-  [NE](ne-16bit.md#lifting) are explicit unsupported effects, so most functions
-  that are called far are `partial`.
+- String instructions and the other forms listed for
+  [NE](ne-16bit.md#lifting) are explicit unsupported effects. Calls are not
+  modelled, so a function that calls is `partial`; see
+  [stack frames and parameters](ne-16bit.md#stack-frames-and-parameters).
 
 ## Usage
 

@@ -798,6 +798,10 @@ The suffix is a hexadecimal byte offset from ESP at entry (`stack_c` means 12 by
 
 The linked image must supply an unambiguous function symbol in `.text` with a name and size. The graph must verify the function boundary. The complete, straight-line leaf must end in a plain `ret` and use consecutive full words starting at `[esp+4]`. The limits are 64 instructions including the return and 12 words. The process entry, gaps, narrow reads, stores, stack adjustments and uses of incoming data registers rule out these names. New i386 ELF sweep plans carry bit 104. Earlier plans keep their keys and text.
 
+## 16-bit x86 frames
+
+Semantic profile bit 89 (`PassSet::X86_16_FRAMES`) applies to `x86_16` graphs of the `ne` and `mz` formats. The lifter names registers as 16-bit values, lifts `retf` and `retf N` as returns that also pop CS, gives a segment a new, undetermined base at each write to `es`, `ds` or `ss` (see [loaded segment registers](ne-16bit.md#loaded-segment-registers)), records from the returns whether the return address is near or far (the function's convention), and the printer names frame slots by their offset from the entry `sp`. Stack parameters are declared only for a function whose instructions are all lifted and that makes no call, or whose proven returns all remove words (`ret N`); its returns, which must agree, place the first one two or four bytes above the entry `sp`. The names are low-confidence inferences. A push of `bp`, `si`, `di` or `ds` is hidden only where the function restores the register; that they are preserved is a compiler custom, and nothing is assumed about callees. See [stack frames and parameters](ne-16bit.md#stack-frames-and-parameters). New NE and MZ sweep plans carry bit 89. Earlier plans keep their keys and text.
+
 ## 32-bit x86 calls (PE i386)
 
 From semantic profile 79 (sweep profile v120, IR schema 49; `src/x86_32_abi.rs`) a call in a PE i386 function is modeled only when evidence fixes how many bytes its callee removes from the stack; otherwise it stays `__opaque` with the reason (`32-bit call stack effect is not known: ...`). The evidence, in the order it is used:

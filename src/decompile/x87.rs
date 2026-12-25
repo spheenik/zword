@@ -154,6 +154,7 @@ mod tests {
                 instructions,
             }],
             lift_coverage: Vec::new(),
+            x86_16_call: None,
         }
     }
 

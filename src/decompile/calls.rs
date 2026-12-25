@@ -984,6 +984,7 @@ pub fn function_convention(
             } if evidence.caller_entry == ir.entry)
         });
     match go {
+        _ if ir.x86_16_call.is_some() => ir.x86_16_call.map(CallConvention::X86_16),
         true => go_register_convention(&side.architecture),
         false
             if ir.schema_version >= crate::ir::I386_ABI_IR_SCHEMA_VERSION
@@ -1463,7 +1464,7 @@ pub fn argument_registers(convention: CallConvention) -> &'static [&'static str]
         | CallConvention::GoWriteBarrierArm64 => &[],
         CallConvention::I386(call) => call.kind.argument_registers(),
         // 68000 family, GCC: every argument is on the stack.
-        CallConvention::M68kGcc => &[],
+        CallConvention::M68kGcc | CallConvention::X86_16(_) => &[],
         CallConvention::Aapcs32 | CallConvention::Aapcs32Vfp => {
             &["arm_r0", "arm_r1", "arm_r2", "arm_r3"]
         }
@@ -1484,6 +1485,7 @@ pub fn stack_pointer(convention: CallConvention) -> Option<&'static str> {
         CallConvention::Sparc64 => Some(super::abi::SPARC64.stack_pointer),
         CallConvention::AvrGcc => Some("avr_sp"),
         CallConvention::M68kGcc => Some("m68k_sp"),
+        CallConvention::X86_16(_) => Some(crate::ir::X86_16_STACK_POINTER),
         CallConvention::XtensaCall0
         | CallConvention::XtensaWindowed
         | CallConvention::XtensaCall4
@@ -1533,6 +1535,8 @@ pub fn outgoing_stack_base(convention: CallConvention) -> Option<i64> {
         CallConvention::I386(_) => Some(0),
         // 68000 family: likewise.
         CallConvention::M68kGcc => Some(0),
+        // 16-bit x86: a call pushes its return address, so likewise.
+        CallConvention::X86_16(_) => Some(0),
         // AAPCS32: a call pushes nothing; the first stack argument is at SP.
         CallConvention::Aapcs32 | CallConvention::Aapcs32Vfp => Some(0),
         _ => None,
@@ -1573,6 +1577,8 @@ pub fn incoming_stack_base(convention: CallConvention) -> Option<i64> {
         CallConvention::I386(_) => Some(4),
         // 68000 family: likewise.
         CallConvention::M68kGcc => Some(4),
+        // Above the return address, near or far.
+        CallConvention::X86_16(call) => Some(i64::from(call.return_address_bytes)),
         // AAPCS32: the return address is in LR, so the first stack
         // parameter is at the entry SP.
         CallConvention::Aapcs32 | CallConvention::Aapcs32Vfp => Some(0),
@@ -1601,7 +1607,7 @@ pub(crate) fn stack_argument_slot_bytes(convention: CallConvention) -> i64 {
         CallConvention::MipsO32 => i64::from(MIPS_O32.stack_slot),
         CallConvention::Ppc32Sysv => i64::from(super::abi::PPC32_SYSV.stack_slot),
         CallConvention::Sparc32 => i64::from(super::abi::SPARC32.stack_slot),
-        CallConvention::AvrGcc => 2,
+        CallConvention::AvrGcc | CallConvention::X86_16(_) => 2,
         CallConvention::XtensaCall0
         | CallConvention::XtensaWindowed
         | CallConvention::XtensaCall4
@@ -3057,6 +3063,25 @@ fn entry_value(
 /// value.
 const MAX_STACK_CHAIN: usize = 256;
 
+/// `constant`, added to or taken from the stack pointer `sp` in a value of
+/// `bits` bits, as a signed offset. Sixteen bits count only for the stack
+/// pointer of 16-bit x86 (AVR's is as wide, under a convention).
+pub(super) fn sp_displacement(
+    function: &Function,
+    sp: VarId,
+    constant: u128,
+    bits: u16,
+) -> Option<i64> {
+    match bits {
+        64 => Some(constant as u64 as i64),
+        32 => Some(i64::from(constant as u32 as i32)),
+        16 if function.var_is(sp, crate::ir::X86_16_STACK_POINTER) => {
+            Some(i64::from(constant as u16 as i16))
+        }
+        _ => None,
+    }
+}
+
 /// `value`, a value of the stack pointer `sp`, as an offset from its value
 /// at function entry: a chain of additions and subtractions of constants
 /// (pushes, pops, frame allocation and release) ending at the entry value.
@@ -3065,11 +3090,9 @@ pub(super) fn sp_entry_offset(function: &Function, mut value: ValueId, sp: VarId
     for _ in 0..MAX_STACK_CHAIN {
         let current = function.values.get(value as usize)?;
         let constant = |id: ValueId| match function.values.get(id as usize).map(|v| &v.op) {
-            Some(Op::Const(constant)) => match current.bits {
-                64 => Some(constant.get() as u64 as i64),
-                32 => Some(i64::from(constant.get() as u32 as i32)),
-                _ => None,
-            },
+            Some(Op::Const(constant)) => {
+                sp_displacement(function, sp, constant.get(), current.bits)
+            }
             _ => None,
         };
         match current.op {
@@ -3103,11 +3126,7 @@ pub fn entry_stack_offset(function: &Function, value: ValueId, sp: VarId) -> Opt
         Some(Op::Const(constant)) => Some(Some(constant.get())),
         _ => None,
     };
-    let signed = |constant: u128| match value.bits {
-        64 => Some(constant as u64 as i64),
-        32 => Some(i64::from(constant as u32 as i32)),
-        _ => None,
-    };
+    let signed = |constant: u128| sp_displacement(function, sp, constant, value.bits);
     match &value.op {
         Op::LiveIn(var) if *var == sp => Some(0),
         Op::Bin(BinaryOp::Add, a, b) => match (leaf(*a)?, leaf(*b)?) {

@@ -604,7 +604,7 @@ pub fn infer(
         let sp = (0..function.vars.len())
             .filter_map(|index| VarId::try_from(index).ok())
             .find(|&var| {
-                ["rsp", "sp", "esp"]
+                ["rsp", "sp", "esp", crate::ir::X86_16_STACK_POINTER]
                     .iter()
                     .any(|name| function.var_is(var, name))
                     || (arm32 && function.var_is(var, "arm_r13"))

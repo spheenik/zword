@@ -578,6 +578,7 @@ mod tests {
             partial_count: 0,
             opaque_count: 0,
             lift_coverage: Vec::new(),
+            x86_16_call: None,
         };
         let after = eval::run_ir(&ir, SEED, 4).expect("modeled").machine;
         (eval::Machine::new(SEED), after)

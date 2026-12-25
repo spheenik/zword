@@ -2714,6 +2714,26 @@ fn typed_text(
         && ir.boundary_confidence == BoundaryConfidence::Verified
         && callees.elf_i386_stack_entry(function.entry)
         && super::elf_i386_words::infer(ir, function, &table, &mut summary);
+    if profile.has_x86_16_frames()
+        && side.is_some_and(|side| side.architecture == crate::ne::ARCHITECTURE)
+    {
+        let graph_partial = side.is_some_and(|side| side.graph_partial);
+        super::x86_16_params::infer(ir, graph_partial, &mut summary);
+        let gaps = [
+            (IssueKind::SecondResultInDx, summary.unshown_dx),
+            (IssueKind::UnprovenReturn, summary.unproven_return),
+            (IssueKind::LoadedSegment, summary.loaded_segment_access),
+        ];
+        for (kind, address) in gaps {
+            if let Some(address) = address {
+                function.issues.push(hir::Issue {
+                    kind,
+                    address: Some(address),
+                });
+                function.status = Status::Partial;
+            }
+        }
+    }
     // The floats-and-saves layer: what the unwind codes of a Microsoft x64
     // function that saves one of XMM6-XMM15 say it saves (`float_calls`).
     if profile.has_floats_and_saves()

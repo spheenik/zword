@@ -1396,6 +1396,8 @@ fn hide_saves(
                         | CallConvention::M68kGcc
                 ) {
                 32
+            } else if matches!(convention, CallConvention::X86_16(_)) {
+                16
             } else if let Some(variant) = mips {
                 u16::from(variant.gpr_bits())
             } else {
@@ -1502,6 +1504,13 @@ fn hide_saves(
             {
                 continue;
             }
+            // The registers 16-bit x86 preserves are a custom, not a proof:
+            // the body has to restore this one.
+            if matches!(convention, CallConvention::X86_16(_))
+                && !given_back(function, var, sp, offset)
+            {
+                continue;
+            }
             kind[id as usize] = Kind::HiddenSave;
             // The swap a big-endian save stores is printed nowhere else
             // when the save is its only reader.
@@ -1519,8 +1528,12 @@ fn hide_saves(
                 }
             }
             // The saves named are registers of the function's caller.
-            if !pc_word && !hidden.contains(root) {
-                hidden.push(root.clone());
+            if !pc_word
+                && !hidden
+                    .iter()
+                    .any(|seen| seen == crate::ir::printed_root(root))
+            {
+                hidden.push(crate::ir::printed_root(root).to_owned());
             }
         }
     }
@@ -1534,6 +1547,71 @@ fn restored_whole(function: &Function, sp: VarId, offset: i64) -> bool {
         matches!(value.op, Op::Load { addr, .. }
             if value.bits == 128 && entry_stack_offset(function, addr, sp) == Some(offset))
     })
+}
+
+/// Whether the 16-bit save of `var` at entry offset `slot` is restored: every
+/// return leaves in the register its entry value or what the slot holds, one
+/// at least the latter; no other exit leaves the function; nothing else
+/// stores to the slot; and the stack segment is not changed.
+fn given_back(function: &Function, var: VarId, sp: VarId, slot: i64) -> bool {
+    let overwritten = function.values.iter().any(|value| {
+        matches!(value.op, Op::Store { addr, v, .. }
+        if !matches!(function.value(v).op, Op::LiveIn(same) if same == var)
+            && entry_stack_offset(function, addr, sp).is_some_and(|start| {
+                start < slot + 2
+                    && slot < start + i64::from(function.value(v).bits.div_ceil(8))
+            }))
+    });
+    // A loaded `ss` puts the slot the restore reads in another segment.
+    let stack_moved = function.values.iter().any(|value| {
+        matches!(value.op, Op::OpaqueEffect { reason, .. }
+        if function.symbols.get(reason as usize).is_some_and(|reason| {
+            reason == crate::ir::x86_16_segment_loaded("ss")
+        }))
+    });
+    if overwritten || stack_moved {
+        return false;
+    }
+    let mut work: Vec<ValueId> = Vec::new();
+    for block in &function.blocks {
+        match &block.term {
+            Terminator::Return { values, .. } => {
+                let Some(&(_, value)) = values
+                    .iter()
+                    .find(|(loc, _)| *loc == RetLoc::Preserved(var))
+                else {
+                    return false;
+                };
+                work.push(value);
+            }
+            Terminator::TailCall { .. }
+            | Terminator::IndirectJump { .. }
+            | Terminator::Unrecovered { .. } => return false,
+            Terminator::Jump(_)
+            | Terminator::Branch { .. }
+            | Terminator::Switch { .. }
+            | Terminator::NoReturn => {}
+        }
+    }
+    let mut seen = std::collections::BTreeSet::new();
+    let mut restored = false;
+    while let Some(id) = work.pop() {
+        if !seen.insert(id) {
+            continue;
+        }
+        let value = function.value(id);
+        match &value.op {
+            Op::LiveIn(same) if *same == var => {}
+            Op::Load { addr, .. }
+                if value.bits == 16 && entry_stack_offset(function, *addr, sp) == Some(slot) =>
+            {
+                restored = true;
+            }
+            Op::Phi { inputs, .. } => work.extend(inputs.iter().map(|&(_, input)| input)),
+            _ => return false,
+        }
+    }
+    restored
 }
 
 const LAST: i64 = i64::MAX;

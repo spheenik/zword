@@ -2195,6 +2195,8 @@ enum SnapshotCpu {
     FilesetX1,
     I386,
     X64,
+    /// An NE module or a plain DOS program.
+    X86_16,
 }
 
 impl SnapshotCpu {
@@ -2220,6 +2222,8 @@ impl SnapshotCpu {
         let key = current_rendering(self.newest_key(name));
         if self == Self::I386 && name == SWEEP_PROFILE {
             with_elf_i386_stack_words(key)
+        } else if self == Self::X86_16 && name == SWEEP_PROFILE {
+            with_x86_16_frames(key)
         } else {
             key
         }
@@ -3576,6 +3580,13 @@ fn with_plt_arguments(mut key: ProfileKey) -> ProfileKey {
     key
 }
 
+/// Bit 89 lifts 16-bit x86. It asks the image nothing new, so the key keeps
+/// its callee sources.
+fn with_x86_16_frames(mut key: ProfileKey) -> ProfileKey {
+    key.semantic_profile |= semantic_profiles::X86_16_FRAMES_PROFILE_OFFSET;
+    key
+}
+
 /// Bit 104 asks the image for evidence about the function's own entry.
 /// Keep the old v70 key and its sources available for replay.
 fn with_elf_i386_stack_words(mut key: ProfileKey) -> ProfileKey {
@@ -3973,6 +3984,8 @@ fn listed_expression_keys(key: &ProfileKey) -> impl Iterator<Item = ProfileKey> 
         .filter(|key| key.name == SWEEP_PROFILE)
         .cloned()
         .map(with_elf_i386_stack_words);
+    let x86_16 =
+        (key.name == SWEEP_PROFILE).then(|| SnapshotCpu::X86_16.rendering_key(SWEEP_PROFILE));
     let scalar = pointers
         .clone()
         .map(with_named_objects)
@@ -4111,6 +4124,7 @@ fn listed_expression_keys(key: &ProfileKey) -> impl Iterator<Item = ProfileKey> 
         cursors,
         rows,
         tailed,
+        x86_16,
         elf_i386,
         intel_slotted,
         i386_objects,
@@ -6022,6 +6036,12 @@ fn snapshot_is_thin_macho_aes(file: &mut File, already_read: &[u8]) -> bool {
         && thin_macho_aes_sweep_header(&data)
 }
 
+/// An MZ file that is analyzed as 16-bit x86: the images `Image` opens as
+/// NE modules or plain DOS programs.
+fn snapshot_is_x86_16(file: &mut File) -> bool {
+    matches!(crate::ne::probe(file), Ok(Some(_))) || matches!(crate::mz::probe(file), Ok(true))
+}
+
 fn snapshot_sweep_profile_for_id(
     root: &Path,
     path: &Path,
@@ -6059,6 +6079,7 @@ fn snapshot_sweep_profile_for_id(
             Some(0x8664) => x86(PE_X64_SIGNED_DISPATCH_SWEEP_PROFILE),
             Some(0xaa64) => ordinary(PE_AARCH64_FLOAT_CHECKS_SWEEP_PROFILE),
             _ if snapshot_is_pe32_i386(&mut file) => x86(PE_I386_CALLER_CLEANUP_SWEEP_PROFILE),
+            _ if snapshot_is_x86_16(&mut file) => Ok((SWEEP_PROFILE, false, SnapshotCpu::X86_16)),
             _ => ordinary(SWEEP_PROFILE),
         };
     }
@@ -11504,6 +11525,16 @@ user-definitions
                 } else {
                     assert!(dispatched && key.semantic_profile & scalar != 0);
                 }
+            } else if key.semantic_profile & (1 << 89) != 0 {
+                assert_eq!(key.name, super::SWEEP_PROFILE);
+                let mut former = key.clone();
+                former.semantic_profile &= !(1 << 89);
+                assert!(keys.contains(&former));
+                assert_eq!(*key, super::with_x86_16_frames(former.clone()));
+                assert_ne!(
+                    super::profile_id_for(limits, key).unwrap(),
+                    super::profile_id_for(limits, &former).unwrap()
+                );
             } else if key.semantic_profile & (1 << 104) != 0 {
                 assert_eq!(key.name, super::SWEEP_PROFILE);
                 let former = super::before_itanium_names(super::leavew_newest_key(super::profile(
@@ -16882,6 +16913,25 @@ user-definitions
                 leavew_newest_key(profile(name))
             ))))
         );
+        Ok(())
+    }
+
+    /// A DOS program plans the default profile with bit 89.
+    #[test]
+    fn a_dos_program_plans_with_the_sixteen_bit_frames() -> Result<()> {
+        let program = crate::mz::tests::program(&[0xc3], &[], (0, 0));
+        let fixture = Fixture::build_with_bytes(&program);
+        let (root, binary) = (&fixture.root, &fixture.binary_id);
+        let snapshot = open_snapshot(root, binary)?;
+        let (name, _, cpu) = snapshot_sweep_profile(root, &snapshot)?;
+        assert_eq!((name, cpu), (SWEEP_PROFILE, SnapshotCpu::X86_16));
+        let earlier = SnapshotCpu::Other.rendering_key(name);
+        let fresh = cpu.rendering_key(name);
+        assert_eq!(fresh, with_x86_16_frames(earlier.clone()));
+        assert_eq!(fresh.semantic_profile ^ earlier.semantic_profile, 1 << 89);
+        assert_eq!(fresh.callee_sources, earlier.callee_sources);
+        assert!(semantic_profile_of(Some(&fresh)).has_x86_16_frames());
+        assert!(expression_keys(&profile(name)).any(|key| key == fresh));
         Ok(())
     }
 

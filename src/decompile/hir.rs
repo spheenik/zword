@@ -168,6 +168,17 @@ pub enum IssueKind {
     /// return at the address with nothing in the function reading them
     /// (`m68k_results`).
     M68kConditionCodesLeft,
+    /// The 16-bit x86 return at the address leaves a value the function
+    /// wrote in DX and nothing reads, the register of the high half of a
+    /// `dx:ax` result, which is not modeled (`x86_16_params`).
+    SecondResultInDx,
+    /// The 16-bit x86 return at the address is printed as one but not proven
+    /// to be one: `sp` is past a call or an instruction that is not lifted,
+    /// or the return address may have been written (`x86_16_stack`).
+    UnprovenReturn,
+    /// A 16-bit x86 access whose address names no segment, after `ds` or `ss`
+    /// may have been loaded with another selector (`x86_16_stack`).
+    LoadedSegment,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -1185,7 +1196,7 @@ impl Function {
     pub fn var_name_ref(&self, var: VarId) -> std::borrow::Cow<'_, str> {
         use std::borrow::Cow;
         match self.vars.get(usize::from(var)).map(|var| &var.variable) {
-            Some(Variable::Register { root }) => Cow::Borrowed(root),
+            Some(Variable::Register { root }) => Cow::Borrowed(crate::ir::printed_root(root)),
             Some(Variable::SegmentBase { segment }) => Cow::Owned(format!("{segment}_base")),
             Some(Variable::Flags) => Cow::Borrowed("flags"),
             Some(Variable::Nzcv) => Cow::Borrowed("nzcv"),
@@ -1195,8 +1206,9 @@ impl Function {
         }
     }
 
-    /// Whether [`Self::var_name`] of `var` is `name`, without building the
-    /// name of a register.
+    /// Whether `var` is the register of root `name`, or for anything but a
+    /// register whether [`Self::var_name`] is `name`. A 16-bit x86 root
+    /// (`x86_16_si`) is matched as the root, not as the name it prints under.
     pub fn var_is(&self, var: VarId, name: &str) -> bool {
         match self.vars.get(usize::from(var)).map(|var| &var.variable) {
             Some(Variable::Register { root }) => root == name,

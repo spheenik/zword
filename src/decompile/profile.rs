@@ -583,6 +583,11 @@ impl PassSet {
     /// holds, the entry register, or the unknown (`explicit_returns`).
     /// Selected, over bit 105, by a graph with two return instructions.
     pub const EXPLICIT_RETURNS: Self = Self(1 << 111);
+    /// Bit 89. Lift 16-bit x86 (NE modules and DOS programs) with registers
+    /// of their own width and stack pointer: a stack frame tracked from
+    /// entry, far returns, and the incoming stack words of a function
+    /// without calls (`x86_16_frames`). Selected by an x86-16 graph.
+    pub const X86_16_FRAMES: Self = Self(1 << 95);
 
     pub const fn contains(self, other: Self) -> bool {
         self.0 & other.0 == other.0
@@ -1329,6 +1334,10 @@ impl SemanticProfile {
         self.passes.contains(PassSet::ARM32_APCS_FRAMES)
     }
 
+    pub(crate) const fn has_x86_16_frames(&self) -> bool {
+        self.passes.contains(PassSet::X86_16_FRAMES)
+    }
+
     pub(crate) const fn has_itanium_names(&self) -> bool {
         self.passes.contains(PassSet::ITANIUM_NAMES)
     }
@@ -1814,6 +1823,9 @@ pub(crate) const ITANIUM_NAMES_PROFILE_OFFSET: ProfileId = 1 << 98;
 /// over bit 105 on the rows that take it, and changes only the text of a
 /// function some of whose returns show a value and some none.
 pub(crate) const EXPLICIT_RETURNS_PROFILE_OFFSET: ProfileId = 1 << 99;
+/// Bit 89: the registers, stack frames and far returns of 16-bit x86. It
+/// changes the lift of NE and plain MZ graphs.
+pub(crate) const X86_16_FRAMES_PROFILE_OFFSET: ProfileId = 1 << 89;
 const SLOT_TYPE_OFFSETS: ProfileId = ARGUMENT_SLOTS_PROFILE_OFFSET | NAMED_OBJECTS_PROFILE_OFFSET;
 /// Bit 116: argument evidence across ARM32 calls, over every layer of an
 /// ARM32 graph.
@@ -1895,7 +1907,8 @@ const RENDERING_OFFSETS: ProfileId = EXPRESSION_OFFSETS
     | FORWARDED_POINTERS_PROFILE_OFFSET
     | ARM32_APCS_FRAMES_PROFILE_OFFSET
     | ITANIUM_NAMES_PROFILE_OFFSET
-    | EXPLICIT_RETURNS_PROFILE_OFFSET;
+    | EXPLICIT_RETURNS_PROFILE_OFFSET
+    | X86_16_FRAMES_PROFILE_OFFSET;
 /// The lazy offsets above the former `u32` id. A new layer adds its bit
 /// here and its pass in `lazy_twin`.
 const NEXT_LAYER_OFFSETS: ProfileId = CALLEE_TYPES_PROFILE_OFFSET
@@ -2651,6 +2664,9 @@ fn lazy_twin_shared(
         }
         if lazy & EXPLICIT_RETURNS_PROFILE_OFFSET != 0 {
             twin.passes = twin.passes.union(PassSet::EXPLICIT_RETURNS);
+        }
+        if lazy & X86_16_FRAMES_PROFILE_OFFSET != 0 {
+            twin.passes = twin.passes.union(PassSet::X86_16_FRAMES);
         }
         if lazy & SCALAR_FLOATS_PROFILE_OFFSET != 0 {
             twin.passes = twin.passes.union(PassSet::SCALAR_FLOATS);
@@ -3999,7 +4015,9 @@ pub(crate) fn before_exact_division() -> &'static SemanticProfile {
 pub(crate) fn before_frame_index_aliases() -> &'static SemanticProfile {
     with_offsets(
         before_code_addresses(),
-        RENDERING_OFFSETS & (FRAME_INDEX_ALIASES_PROFILE_OFFSET - 1),
+        RENDERING_OFFSETS
+            & (FRAME_INDEX_ALIASES_PROFILE_OFFSET - 1)
+            & !X86_16_FRAMES_PROFILE_OFFSET,
         0,
     )
 }
@@ -4024,7 +4042,7 @@ pub(crate) fn bits_from_90() -> Vec<(u32, &'static SemanticProfile, &'static Sem
 pub(crate) fn before_float_result_calls() -> &'static SemanticProfile {
     with_offsets(
         before_code_addresses(),
-        RENDERING_OFFSETS & (FLOAT_RESULT_CALLS_PROFILE_OFFSET - 1),
+        RENDERING_OFFSETS & (FLOAT_RESULT_CALLS_PROFILE_OFFSET - 1) & !X86_16_FRAMES_PROFILE_OFFSET,
         0,
     )
 }
@@ -4033,7 +4051,7 @@ pub(crate) fn before_float_result_calls() -> &'static SemanticProfile {
 pub(crate) fn before_pair_result_calls() -> &'static SemanticProfile {
     with_offsets(
         before_code_addresses(),
-        RENDERING_OFFSETS & (PAIR_RESULT_CALLS_PROFILE_OFFSET - 1),
+        RENDERING_OFFSETS & (PAIR_RESULT_CALLS_PROFILE_OFFSET - 1) & !X86_16_FRAMES_PROFILE_OFFSET,
         0,
     )
 }
@@ -4051,6 +4069,7 @@ pub(crate) fn before_repeated_tail_jumps() -> &'static SemanticProfile {
         // Bits 93 to 99 are later layers below these bits.
         RENDERING_OFFSETS
             & (REPEATED_TAIL_JUMPS_PROFILE_OFFSET - 1)
+            & !X86_16_FRAMES_PROFILE_OFFSET
             & !LOOP_COUNTER_NAMES_PROFILE_OFFSET
             & !POINTER_EVIDENCE_PROFILE_OFFSET
             & !ARM32_CALLER_WIDTHS_PROFILE_OFFSET
@@ -4069,6 +4088,7 @@ pub(crate) fn before_mixed_tail_jumps() -> &'static SemanticProfile {
         // Bits 93 to 99 are later layers below these bits.
         RENDERING_OFFSETS
             & (MIXED_TAIL_JUMPS_PROFILE_OFFSET - 1)
+            & !X86_16_FRAMES_PROFILE_OFFSET
             & !LOOP_COUNTER_NAMES_PROFILE_OFFSET
             & !POINTER_EVIDENCE_PROFILE_OFFSET
             & !ARM32_CALLER_WIDTHS_PROFILE_OFFSET
@@ -4087,6 +4107,7 @@ pub(crate) fn before_forwarded_floats() -> &'static SemanticProfile {
         // Bits 93 to 99 are later layers below these bits.
         RENDERING_OFFSETS
             & (FORWARDED_FLOATS_PROFILE_OFFSET - 1)
+            & !X86_16_FRAMES_PROFILE_OFFSET
             & !LOOP_COUNTER_NAMES_PROFILE_OFFSET
             & !POINTER_EVIDENCE_PROFILE_OFFSET
             & !ARM32_CALLER_WIDTHS_PROFILE_OFFSET
@@ -4133,6 +4154,7 @@ pub(crate) fn before_unwind_owners() -> &'static SemanticProfile {
         before_code_addresses(),
         RENDERING_OFFSETS
             & (UNWIND_OWNERS_PROFILE_OFFSET - 1)
+            & !X86_16_FRAMES_PROFILE_OFFSET
             & !PLT_ARGUMENTS_PROFILE_OFFSET
             & !ELF_I386_STACK_WORDS_PROFILE_OFFSET
             & !SSA_PROVENANCE_PROFILE_OFFSET
@@ -4158,6 +4180,7 @@ pub(crate) fn before_frame_cursors() -> &'static SemanticProfile {
         // Bits 111 to 119 stand over the bits from 120 on.
         RENDERING_OFFSETS
             & (FRAME_CURSORS_PROFILE_OFFSET - 1)
+            & !X86_16_FRAMES_PROFILE_OFFSET
             & !POINTER_SLOT_OFFSETS
             & !SLOT_TYPE_OFFSETS
             & !STRING_SLOTS_PROFILE_OFFSET
@@ -4475,7 +4498,14 @@ pub(crate) fn before_itanium_names() -> &'static SemanticProfile {
 /// `return;`.
 #[cfg(test)]
 pub(crate) fn before_explicit_returns() -> &'static SemanticProfile {
-    with_offsets(current(), 0, EXPLICIT_RETURNS_PROFILE_OFFSET)
+    with_offsets(before_x86_16_frames(), 0, EXPLICIT_RETURNS_PROFILE_OFFSET)
+}
+
+/// The dispatcher before bit 89: 16-bit x86 registers of no known width,
+/// no stack frame and no far return.
+#[cfg(test)]
+pub(crate) fn before_x86_16_frames() -> &'static SemanticProfile {
+    with_offsets(current(), 0, X86_16_FRAMES_PROFILE_OFFSET)
 }
 
 #[cfg(test)]
@@ -4774,6 +4804,10 @@ fn select_rendering(
             0
         };
         EXPRESSION_OFFSETS | TAIL_JUMP_OFFSETS | POINTER_SLOT_OFFSETS | slots
+    } else if graph.architecture == crate::ne::ARCHITECTURE
+        && matches!(graph.format.as_str(), crate::ne::FORMAT | crate::mz::FORMAT)
+    {
+        EXPRESSION_OFFSETS | TAIL_JUMP_OFFSETS | X86_16_FRAMES_PROFILE_OFFSET
     } else {
         EXPRESSION_OFFSETS | TAIL_JUMP_OFFSETS
     };
@@ -7022,14 +7056,20 @@ mod tests {
         assert_eq!(bit, 1 << 99);
         assert_eq!(PassSet::EXPLICIT_RETURNS, PassSet(1 << 111));
         let prior = before_explicit_returns();
-        assert_eq!(current().id, prior.id | bit);
-        assert_explicit_return_layer(prior, current(), true);
+        assert_eq!(before_x86_16_frames().id, prior.id | bit);
+        assert_explicit_return_layer(prior, before_x86_16_frames(), true);
         // A caller that took the bit and one that did not read their
         // callees under one profile, the one the profile before read
         // them under.
-        assert_eq!(callee_reader(current()), without_callee_types(prior));
+        assert_eq!(
+            callee_reader(before_x86_16_frames()),
+            without_callee_types(prior)
+        );
         assert_eq!(callee_reader(prior), without_callee_types(prior));
-        assert_ne!(without_callee_types(current()), without_callee_types(prior));
+        assert_ne!(
+            without_callee_types(before_x86_16_frames()),
+            without_callee_types(prior)
+        );
         assert!(!callee_reader(current()).has_explicit_returns());
         assert!(!callee_reader(current()).has_callee_types());
         assert_eq!(profile(prior.id), Some(prior));
@@ -7116,6 +7156,41 @@ mod tests {
     /// code with a frame word of the ARM Procedure Call Standard, or a call
     /// the graph names a profiling call. Every other graph keeps the
     /// profile it had.
+    /// Bit 89 is taken by NE and plain MZ graphs of 16-bit x86 and by no
+    /// other: they keep the profile they had.
+    #[test]
+    fn x86_16_frames_are_selected_for_sixteen_bit_x86_graphs_only() {
+        use super::super::system_float_values_tests::graph;
+
+        let bit = X86_16_FRAMES_PROFILE_OFFSET;
+        assert_eq!(bit, 1 << 89);
+        assert_eq!(PassSet::X86_16_FRAMES, PassSet(1 << 95));
+        let prior = before_x86_16_frames();
+        assert_eq!(current().id, prior.id | bit);
+        assert_eq!(profile(prior.id), Some(prior));
+        for (format, architecture, selected) in [
+            ("mz", "x86_16", true),
+            ("ne", "x86_16", true),
+            ("elf", "x86_64", false),
+            ("pe", "i386", false),
+        ] {
+            let body = graph(format, architecture, 0x10000, &[(&[&[0xc3]], &[])]);
+            let old = for_graph(prior, &body);
+            let chosen = for_graph(current(), &body);
+            assert!(!old.has_x86_16_frames(), "{format}");
+            assert_eq!(chosen.has_x86_16_frames(), selected, "{format}");
+            if selected {
+                assert_eq!(chosen.id, old.id | bit, "{format}");
+                assert_eq!(chosen.passes, old.passes.union(PassSet::X86_16_FRAMES));
+            } else {
+                assert_eq!(chosen.id & bit, 0, "{format}");
+            }
+            assert_eq!(profile(chosen.id), Some(chosen));
+            assert_eq!(for_graph(chosen, &body), chosen);
+            assert_eq!(for_graph(old, &body), old);
+        }
+    }
+
     #[test]
     fn apcs_frames_stand_over_forwarded_pointers_on_arm32_elf_graphs_that_have_them() {
         use super::super::{calls::NoCallees, system_float_values_tests::graph};
@@ -7465,7 +7540,10 @@ mod tests {
             super::super::callees::source_digest_for_profile(current().id),
             super::super::callees::source_digest_for_profile(named.id)
         );
-        assert_eq!(callee_reader(current()), without_callee_types(named));
+        assert_eq!(
+            callee_reader(before_x86_16_frames()),
+            without_callee_types(named)
+        );
         assert!(callee_reader(current()).has_itanium_names());
         let body = block(
             "elf",
@@ -7994,7 +8072,9 @@ mod tests {
         assert_eq!(wide, framed | (1 << 97));
         let returned = before_explicit_returns().id;
         assert_eq!(returned, wide | (1 << 98));
-        assert_eq!(current().id, returned | (1 << 99));
+        let narrow = before_x86_16_frames().id;
+        assert_eq!(narrow, returned | (1 << 99));
+        assert_eq!(current().id, narrow | (1 << 89));
         assert_eq!(profile(forwarded), Some(before_forwarded_pointers()));
         assert_eq!(profile(forwarded | 1 << 88), None);
         assert_eq!(id_json(forwarded), format!("\"{forwarded}\""));
@@ -8065,7 +8145,7 @@ mod tests {
         // Bit 86 shows the registers an ARM32 supervisor call may read.
         // Bit 87 shows a return through another value as an indirect jump.
         // Bit 88 is never defined (the tests probe it as an id without a
-        // profile), and bit 89 is reserved and unused.
+        // profile). Bit 89 lifts 16-bit x86 stack frames.
         // Bits 97, 98 and 99 are assigned: bit 97 lifts the APCS frames and
         // profiling calls of ARM32 ELF code, bit 98 prints Itanium C++ names
         // decoded in full on ELF x86-64, and bit 99 states the return
@@ -8941,7 +9021,7 @@ mod tests {
             before_explicit_returns().passes,
             before_itanium_names().passes.union(PassSet::ITANIUM_NAMES)
         );
-        assert_explicit_return_layer(before_explicit_returns(), current(), true);
+        assert_explicit_return_layer(before_explicit_returns(), before_x86_16_frames(), true);
         assert!(before_itanium_names().has_qualified_abi_header());
         assert!(before_itanium_names().has_objc_arc_contracts());
         assert!(before_itanium_names().has_terminal_noreturn_abi());
@@ -9782,6 +9862,7 @@ mod tests {
             ARM32_APCS_FRAMES_PROFILE_OFFSET,
             ITANIUM_NAMES_PROFILE_OFFSET,
             EXPLICIT_RETURNS_PROFILE_OFFSET,
+            X86_16_FRAMES_PROFILE_OFFSET,
         ];
         let mut seen = 0;
         for offset in offsets {
@@ -10150,6 +10231,8 @@ mod tests {
             EXPLICIT_RETURNS_PROFILE_OFFSET | SSA_PROVENANCE_PROFILE_OFFSET,
             LAZY_OFFSETS & !EXPLICIT_RETURNS_PROFILE_OFFSET,
             LAZY_OFFSETS & !ARM32_APCS_FRAMES_PROFILE_OFFSET,
+            X86_16_FRAMES_PROFILE_OFFSET,
+            LAZY_OFFSETS & !X86_16_FRAMES_PROFILE_OFFSET,
             LAZY_OFFSETS,
         ]);
         // Keep every pre-LDG combination, including the exact old all-bits row.
@@ -11372,7 +11455,10 @@ mod tests {
             before_itanium_names().id | ITANIUM_NAMES_PROFILE_OFFSET
         );
         assert_eq!(profile(returned.id), Some(returned));
-        assert_eq!(current().id, returned.id | EXPLICIT_RETURNS_PROFILE_OFFSET);
+        let narrow = before_x86_16_frames();
+        assert_eq!(narrow.id, returned.id | EXPLICIT_RETURNS_PROFILE_OFFSET);
+        assert_eq!(profile(narrow.id), Some(narrow));
+        assert_eq!(current().id, narrow.id | X86_16_FRAMES_PROFILE_OFFSET);
         assert_eq!(profile(current().id), Some(current()));
         assert_eq!(
             words.passes,
@@ -11618,10 +11704,14 @@ mod tests {
             returned.passes,
             before_itanium_names().passes.union(PassSet::ITANIUM_NAMES)
         );
-        assert_explicit_return_layer(returned, current(), true);
+        assert_explicit_return_layer(returned, before_x86_16_frames(), true);
+        assert_eq!(
+            before_x86_16_frames().passes,
+            returned.passes.union(PassSet::EXPLICIT_RETURNS)
+        );
         assert_eq!(
             current().passes,
-            returned.passes.union(PassSet::EXPLICIT_RETURNS)
+            before_x86_16_frames().passes.union(PassSet::X86_16_FRAMES)
         );
         let only = with_string_slots(before_code_addresses());
         assert!(

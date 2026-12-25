@@ -52,6 +52,7 @@ pub(crate) fn function(blocks: Vec<IrBlock>) -> FunctionIr {
         partial_count: 0,
         opaque_count: 0,
         lift_coverage: Vec::new(),
+        x86_16_call: None,
     }
 }
 

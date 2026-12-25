@@ -1489,6 +1489,9 @@ impl Pass<'_> {
     /// prints nothing: `llistxattr(path, rdx, rcx)` for a spill of rdx.
     /// Only an entry value that prints as a plain integer of the slot's
     /// width is used, so the readers see the type they saw.
+    /// A 16-bit x86 reload no statement prints, as the restore of a register
+    /// that some return does not give back, keeps the store: nothing else
+    /// would show the push.
     fn forward_spills(&self, frame: &FrameInputs<'_>, narrowed: &[Place], inferred: &mut Inferred) {
         let function = self.function;
         for index in 0..inferred.named.len() {
@@ -1547,6 +1550,16 @@ impl Pass<'_> {
             let Op::LiveIn(register) = function.value(entry).op else {
                 continue;
             };
+            // Other conventions hide the saves of their preserved registers
+            // by rule; 16-bit x86 hides one only with proof (`emit`).
+            if matches!(
+                function.vars.get(usize::from(register)).map(|var| &var.variable),
+                Some(Variable::Register { root })
+                    if root.starts_with(crate::ir::X86_16_ROOT_PREFIX)
+            ) && loads.iter().any(|&load| self.printed.of(load).is_empty())
+            {
+                continue;
+            }
             // The entry-spill-types layer: a parameter typed by the reloads
             // of its spill slot, every one of which has the parameter's
             // type, prints those reloads as itself too.

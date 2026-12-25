@@ -101,6 +101,7 @@ fn compare(old: &Run, new: &Run, demoted: bool) -> Result<()> {
             profile::current().id,
             PREVIOUS
                 | STATUS_BIT
+                | (1 << 89)
                 | (1 << 93)
                 | (1 << 94)
                 | (1 << 95)

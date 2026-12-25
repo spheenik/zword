@@ -1001,6 +1001,7 @@ fn only_a_bare_assumed_call_leaves_the_function_exact() {
             partial_count: 1,
             opaque_count: 0,
             lift_coverage: Vec::new(),
+            x86_16_call: None,
         }
     };
     let side = GraphSideInfo::default();

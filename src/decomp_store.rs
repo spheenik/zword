@@ -9112,6 +9112,7 @@ mod tests {
             partial_count: 0,
             opaque_count: 0,
             lift_coverage: Vec::new(),
+            x86_16_call: None,
         };
         let ssa = ssa::build_ssa(&ir);
         let mut result = decompile::render(&ir, &ssa);
@@ -10196,6 +10197,7 @@ mod tests {
             partial_count: 0,
             opaque_count: 0,
             lift_coverage: Vec::new(),
+            x86_16_call: None,
         };
         let options = BuildOptions {
             work_budget: work_budget.unwrap_or(BuildOptions::default().work_budget),
@@ -11249,11 +11251,12 @@ mod tests {
         // Bit 108 asks the callee source a question of its own.
         let now = profile::before_caller_structs();
         assert_eq!(profile::before_loop_counter_names().id ^ now.id, 1 << 108);
-        // Bits 93, 94, 97 and 99 ask the callee source nothing; bits 95,
+        // Bits 89, 93, 94, 97 and 99 ask the callee source nothing; bits 95,
         // 96 and 98 each ask a question of their own.
         assert_eq!(
             profile::current().id ^ now.id,
-            (1 << 93)
+            (1 << 89)
+                | (1 << 93)
                 | (1 << 94)
                 | (1 << 95)
                 | (1 << 96)
@@ -12103,7 +12106,7 @@ mod tests {
             profile::before_arm32_apcs_frames().id | (1 << 97)
         );
         assert_eq!(
-            profile::current().id,
+            profile::before_x86_16_frames().id,
             profile::before_explicit_returns().id | (1 << 99)
         );
         let name = cache_path(&directory, GRAPH_ID, profile::current());

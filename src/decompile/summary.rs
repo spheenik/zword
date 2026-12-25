@@ -92,6 +92,23 @@ pub struct FunctionSummary {
     /// of XMM6-XMM15.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub saved_vectors: Option<u16>,
+    /// Why `params` is not the function's parameter list (16-bit x86,
+    /// `x86_16_params`). An empty `params` without this says there are none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unknown_params: Option<String>,
+    /// A return that leaves in `dx` a value the text does not show, if one
+    /// does (16-bit x86).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unshown_dx: Option<u64>,
+    /// A 16-bit x86 return that is not proven to be one, if there is one
+    /// (`x86_16_params`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unproven_return: Option<u64>,
+    /// The first access of a 16-bit x86 function through a `ds` or `ss` that
+    /// may no longer hold its entry selector: one name in the text may mean
+    /// another place there (`x86_16_params`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub loaded_segment_access: Option<u64>,
 }
 
 impl FunctionSummary {
@@ -323,6 +340,13 @@ pub(super) fn real_uses(
     used
 }
 
+/// The `word`-byte slots a `ret` removing `bytes` of arguments names, where
+/// they are whole words and no more than the slots a signature lists.
+pub(super) fn popped_slots(bytes: u16, word: u16) -> Option<usize> {
+    let slots = usize::from(bytes / word);
+    (bytes.is_multiple_of(word) && slots <= MAX_STACK_PARAMETERS).then_some(slots)
+}
+
 /// Semantic bit 114: the stack arguments of a 32-bit x86 (PE) or AAPCS32
 /// function, beyond what [`summarize`] lists. [`summarize`] takes a slot
 /// for an argument only when the body never stores to it, so an argument
@@ -346,11 +370,11 @@ pub(crate) fn argument_slots(
     let Some(convention) = summary.convention else {
         return;
     };
+    // A count past the slots listed here would be cut short: such a
+    // function keeps the slots its body reads.
     let popped = match convention {
-        CallConvention::I386(call) if call.callee_pops % 4 == 0 => {
-            usize::from(call.callee_pops / 4)
-        }
-        CallConvention::I386(_) | CallConvention::Aapcs32 | CallConvention::Aapcs32Vfp => 0,
+        CallConvention::I386(call) => popped_slots(call.callee_pops, 4).unwrap_or(0),
+        CallConvention::Aapcs32 | CallConvention::Aapcs32Vfp => 0,
         _ => return,
     };
     let Some(base) = incoming_stack_base(convention) else {
@@ -362,13 +386,7 @@ pub(crate) fn argument_slots(
         .iter()
         .filter(|param| matches!(param.place, ParamPlace::Stack { .. }))
         .count();
-    // A count past the slots listed here would be cut short: such a
-    // function keeps the slots its body reads.
-    let mut count = listed.max(if popped <= MAX_STACK_PARAMETERS {
-        popped
-    } else {
-        0
-    });
+    let mut count = listed.max(popped);
     let sp = stack_pointer(convention).and_then(|root| register(function, root));
     if let Some(sp) = sp {
         let slots = |address: ValueId, bits: u16| {
@@ -648,11 +666,14 @@ pub fn summarize(
         }
         // Stack parameters: slots above the incoming base that the body
         // loads and never stores. They follow a full set of register
-        // parameters, which the heuristic adds at low confidence.
-        if let (Some(base), Some(sp)) = (
-            incoming_stack_base(convention),
-            stack_pointer(convention).and_then(|root| register(function, root)),
-        ) {
+        // parameters, which the heuristic adds at low confidence. 16-bit x86
+        // counts its words by its own rule (`x86_16_params`).
+        if !matches!(convention, CallConvention::X86_16(_))
+            && let (Some(base), Some(sp)) = (
+                incoming_stack_base(convention),
+                stack_pointer(convention).and_then(|root| register(function, root)),
+            )
+        {
             let mut loaded = vec![false; MAX_STACK_PARAMETERS];
             let mut stored = vec![false; MAX_STACK_PARAMETERS];
             let word = super::calls::stack_argument_slot_bytes(convention);
@@ -801,6 +822,10 @@ pub fn summarize(
         call_count,
         tail_call_count,
         saved_vectors: None,
+        unknown_params: None,
+        unshown_dx: None,
+        unproven_return: None,
+        loaded_segment_access: None,
     }
 }
 

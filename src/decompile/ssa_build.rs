@@ -346,6 +346,27 @@ fn profiling_clobber(effect: &Effect) -> bool {
     )
 }
 
+/// Whether `effect` is a bounded effect that is a rule of a modeled
+/// instruction, not a gap in its model.
+fn modeled_clobber(effect: &Effect) -> bool {
+    profiling_clobber(effect)
+        || matches!(
+            effect,
+            Effect::BoundedOpaque {
+                reason,
+                registers,
+                segment_bases,
+                flags: false,
+                direction_flag: false,
+                ..
+            } if registers.is_empty()
+                && matches!(
+                    segment_bases.as_slice(),
+                    [segment] if reason == crate::ir::x86_16_segment_loaded(segment)
+                )
+        )
+}
+
 fn unknowns_of(instruction: &InstructionIr, schema_version: u32) -> Unknowns {
     if crate::ir::mips_o32_delay_call(instruction) {
         return Unknowns::Call(CallConvention::MipsO32);
@@ -2644,9 +2665,12 @@ impl<S: Sink> Lower<'_, S> {
                     self.intrinsic_effect(effect)
                 }
             }
-            // A profiling call's clobbers are a rule of the call, in the
-            // plan's bounded unknowns: nothing is run for them.
-            effect if profiling_clobber(effect) => Ok(()),
+            // A modeled clobber is in the plan's bounded unknowns: unless
+            // it also cuts memory, which takes a statement, nothing is run
+            // for it.
+            effect @ Effect::BoundedOpaque { memory: false, .. } if modeled_clobber(effect) => {
+                Ok(())
+            }
             Effect::Opaque { reason } | Effect::BoundedOpaque { reason, .. } => {
                 let memory = match effect {
                     Effect::BoundedOpaque { memory, .. } => *memory,
@@ -3694,6 +3718,11 @@ const PRESERVED_CANDIDATES: &[&str] = &[
     "esi",
     "edi",
     "sp",
+    crate::ir::X86_16_STACK_POINTER,
+    "x86_16_bp",
+    "x86_16_si",
+    "x86_16_di",
+    "x86_16_ds",
     "x19",
     "x20",
     "x21",
@@ -3858,7 +3887,13 @@ const MIPS_PRESERVED: &[&str] = &[
     "mips_r29", "mips_r30",
 ];
 
-const STACK_POINTERS: &[&str] = &["rsp", "esp", "sp", "arm_r13"];
+const STACK_POINTERS: &[&str] = &[
+    "rsp",
+    "esp",
+    "sp",
+    "arm_r13",
+    crate::ir::X86_16_STACK_POINTER,
+];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ReturnKind {
@@ -4740,7 +4775,9 @@ impl<'a> Builder<'a> {
                     .and_then(return_kind)
                     .unwrap_or(ReturnKind::X86);
                 let integer = match kind {
-                    ReturnKind::X86 => lookup("rax").or_else(|| lookup("eax")),
+                    ReturnKind::X86 => lookup("rax")
+                        .or_else(|| lookup("eax"))
+                        .or_else(|| lookup("x86_16_ax")),
                     ReturnKind::Mips => lookup("mips_r2"),
                     ReturnKind::Register | ReturnKind::Arm32 => lookup("x0")
                         .or_else(|| lookup("arm_r0"))
@@ -4864,12 +4901,16 @@ impl<'a> Builder<'a> {
                 for root in PRESERVED_CANDIDATES.iter().chain(mips) {
                     // A register some call in this function clobbers under
                     // its convention is not one this function preserves.
-                    let preserved = STACK_POINTERS.contains(root)
+                    // 16-bit registers are preserved by the convention's
+                    // custom: without one there is nothing to observe.
+                    let preserved = (STACK_POINTERS.contains(root)
                         || *root == "mips_r29"
                         || self
                             .call_masks
                             .iter()
-                            .all(|((convention, _), _)| convention.preserves_register(root));
+                            .all(|((convention, _), _)| convention.preserves_register(root)))
+                        && (self.ir.x86_16_call.is_some()
+                            || !root.starts_with(crate::ir::X86_16_ROOT_PREFIX));
                     if preserved
                         && let Some(var) = lookup(root)
                         && !result.iter().any(|(_, seen)| *seen == var)
@@ -5444,7 +5485,7 @@ impl<'a> Builder<'a> {
                             .effects
                             .iter()
                             .filter(|effect| matches!(effect, Effect::BoundedOpaque { .. }))
-                            .all(profiling_clobber) => {}
+                            .all(modeled_clobber) => {}
                 Unknowns::Bounded => {
                     self.add_issue(IssueKind::UnmodeledInstruction, Some(instruction.address));
                 }
@@ -6095,6 +6136,7 @@ pub fn integer_return_register(convention: CallConvention) -> Option<&'static st
         | CallConvention::GoMorestackAmd64
         | CallConvention::GoMorestackArm64 => None,
         CallConvention::I386(_) => Some("eax"),
+        CallConvention::X86_16(_) => Some("x86_16_ax"),
     }
 }
 

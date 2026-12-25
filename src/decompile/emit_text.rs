@@ -2927,7 +2927,11 @@ impl Printer<'_> {
                     if bits < declared {
                         self.cast(line, id, &type_name(bits));
                     }
-                    let basis = if self.summary.convention.is_none() {
+                    // 16-bit x86 parameters are read off the body.
+                    let basis = if matches!(
+                        self.summary.convention,
+                        None | Some(crate::ir::CallConvention::X86_16(_))
+                    ) {
                         Basis::Assumed
                     } else {
                         value.basis
@@ -8558,6 +8562,13 @@ impl Printer<'_> {
         if stack_words {
             parts.push(super::elf_i386_words::ASSUMPTION.to_owned());
         }
+        if matches!(
+            self.summary.convention,
+            Some(crate::ir::CallConvention::X86_16(_))
+        ) && !self.summary.params.is_empty()
+        {
+            parts.push(super::x86_16_params::ASSUMPTION.to_owned());
+        }
         if !parts.is_empty() {
             let mut line = self.line(0);
             let text = format!("// assumes: {}", parts.join("; "));
@@ -8569,6 +8580,27 @@ impl Printer<'_> {
                 Basis::Assumed,
                 None,
                 assumed.first().and_then(|call| call.assumption),
+            );
+            self.push(line);
+        }
+        // What the signature below does not say.
+        let not_shown = [
+            self.summary
+                .unknown_params
+                .as_ref()
+                .map(|why| format!("// note: stack parameters are unknown: {why}")),
+            self.summary
+                .unshown_dx
+                .map(|_| "// note: the value left in dx at return is not shown".to_owned()),
+        ];
+        for text in not_shown.into_iter().flatten() {
+            let mut line = self.line(0);
+            self.token(
+                &mut line,
+                &text,
+                TokenKind::Punct,
+                EMPTY_ORIGIN,
+                Basis::Derived,
             );
             self.push(line);
         }
@@ -8600,7 +8632,15 @@ impl Printer<'_> {
             self.push(line);
         }
         let mut line = self.line(0);
-        let scalar_type = if self.summary.convention == Some(crate::ir::CallConvention::AvrGcc) {
+        // What a 16-bit x86 root returns is a word, with a convention or
+        // without one.
+        let scalar_type = if self.summary.convention == Some(crate::ir::CallConvention::AvrGcc)
+            || matches!(
+                self.summary.convention,
+                Some(crate::ir::CallConvention::X86_16(_))
+            )
+            || self.returns_x86_16_root()
+        {
             "uint16_t"
         } else if matches!(
             self.summary.convention,
@@ -8850,11 +8890,29 @@ impl Printer<'_> {
                 Basis::Assumed,
             );
         }
+        if self.summary.unknown_params.is_some() {
+            line.text.push_str("/* unknown arguments */");
+        }
         line.text.push_str(") {");
         self.push(line);
         // Variables shared by several blocks are declared here once the
         // body is printed: `declarations`.
         self.header_end = self.lines.len();
+    }
+
+    /// Whether some return hands back a 16-bit x86 register.
+    fn returns_x86_16_root(&self) -> bool {
+        self.function.blocks.iter().any(|block| {
+            let Terminator::Return { values, .. } = &block.term else {
+                return false;
+            };
+            values.iter().any(|&(loc, _)| {
+                matches!(loc, RetLoc::Integer(var)
+                    if matches!(&self.function.vars[usize::from(var)].variable,
+                        Variable::Register { root }
+                            if root.starts_with(crate::ir::X86_16_ROOT_PREFIX)))
+            })
+        })
     }
 
     /// The use-types layer: a global or array named by its data symbol

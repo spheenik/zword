@@ -63,7 +63,10 @@ pub struct StackWidths {
 pub(crate) fn takes_stack_arguments(convention: CallConvention) -> bool {
     matches!(
         convention,
-        CallConvention::MicrosoftX64 | CallConvention::SysvAmd64 | CallConvention::M68kGcc
+        CallConvention::MicrosoftX64
+            | CallConvention::SysvAmd64
+            | CallConvention::M68kGcc
+            | CallConvention::X86_16(_)
     )
 }
 
@@ -76,11 +79,9 @@ pub(crate) fn deep_stack_offset(function: &Function, value: ValueId, sp: VarId) 
     for _ in 0..MAX_OFFSET_STEPS {
         let current = function.values.get(at as usize)?;
         let constant = |id: ValueId| match function.values.get(id as usize).map(|value| &value.op) {
-            Some(Op::Const(constant)) => match current.bits {
-                64 => Some(constant.get() as u64 as i64),
-                32 => Some(i64::from(constant.get() as u32 as i32)),
-                _ => None,
-            },
+            Some(Op::Const(constant)) => {
+                super::calls::sp_displacement(function, sp, constant.get(), current.bits)
+            }
             _ => None,
         };
         match &current.op {
