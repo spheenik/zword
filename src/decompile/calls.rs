@@ -34,6 +34,8 @@ use super::stack_arguments::StackWidths;
 
 #[path = "calls_i386.rs"]
 pub(super) mod i386;
+#[path = "calls_stack_words.rs"]
+mod stack_words;
 
 /// Most stack arguments one call shows.
 pub const MAX_STACK_ARGUMENTS: usize = 12;
